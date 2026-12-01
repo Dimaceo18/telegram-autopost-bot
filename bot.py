@@ -2839,6 +2839,7 @@ def process_album_with_media(uid: int, media_group_id: str, chat_id: int, is_rep
         st["video_file_id"] = videos[0].get('file_id')
     
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     direct_album_video = st.get("step") == "direct_video_wait"
     st["step"] = "waiting_repost_action"
     user_state[uid] = st
@@ -3333,7 +3334,15 @@ def on_watermark_type(c):
         bot.answer_callback_query(c.id, "◀️ Возврат")
         return
     
-    if not st.get("photo_bytes") and not st.get("saved_photo_bytes"):
+    if has_design_video(st):
+        bot.answer_callback_query(c.id, "Наношу водяной знак")
+        if not st.get("designed_video_id"):
+            st["template"] = "watermark"
+        user_state[uid] = st
+        video_template_preview(uid, c.message.chat.id, wm_type)
+        return
+
+    if not st.get("photo_bytes") and not st.get("saved_photo_bytes") and not has_design_video(st):
         st["watermark_type"] = wm_type
         st["step"] = "waiting_watermark_photo"
         user_state[uid] = st
@@ -4765,7 +4774,7 @@ def on_repost_action(c):
             loop.close()
     
     elif action == "watermark":
-        if st.get("photo_bytes") or st.get("saved_photo_bytes"):
+        if st.get("photo_bytes") or st.get("saved_photo_bytes") or has_design_video(st):
             if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_watermark_type"
@@ -4824,7 +4833,7 @@ def on_ai_action(c):
         )
     
     elif action == "watermark":
-        if st.get("photo_bytes") or st.get("saved_photo_bytes"):
+        if st.get("photo_bytes") or st.get("saved_photo_bytes") or has_design_video(st):
             if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_watermark_type"
@@ -4909,8 +4918,9 @@ def on_tg_action(c):
             st["original_text"] = tg_text
             st["original_text_for_ai"] = tg_text
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
         
-        if st.get("photo_bytes") or st.get("saved_photo_bytes"):
+        if st.get("photo_bytes") or st.get("saved_photo_bytes") or has_design_video(st):
             if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_template"
@@ -5050,8 +5060,9 @@ def on_threads_action(c):
             st["original_text"] = threads_text
             st["original_text_for_ai"] = threads_text
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
         
-        if st.get("photo_bytes") or st.get("saved_photo_bytes"):
+        if st.get("photo_bytes") or st.get("saved_photo_bytes") or has_design_video(st):
             if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_template"
@@ -5192,8 +5203,9 @@ def on_post_channel_select(c):
             st["body_raw"] = body
             st["original_text_for_ai"] = current_text
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
         
-        if st.get("photo_bytes") or st.get("saved_photo_bytes"):
+        if st.get("photo_bytes") or st.get("saved_photo_bytes") or has_design_video(st):
             if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_template"
@@ -5308,7 +5320,10 @@ def on_post_channel_select(c):
         # ===== ПУБЛИКАЦИЯ С ПРОВЕРКОЙ НА ТЕСТОВЫЙ КАНАЛ =====
         is_test = is_test_channel(channel_type)
         
-        if st.get("card_bytes"):
+        if st.get("designed_video_id"):
+            bot.send_video(target_channel, st["designed_video_id"], caption=post_text, parse_mode="HTML", supports_streaming=True)
+            bot.answer_callback_query(c.id, "Видео опубликовано ✅")
+        elif st.get("card_bytes"):
             if is_test:
                 try:
                     watermarked_card = apply_watermark_logo_mn(st["card_bytes"])
@@ -5458,8 +5473,9 @@ def on_select_channel(c):
             st["body_raw"] = body
             st["original_text_for_ai"] = current_text
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
         
-        if st.get("photo_bytes") or st.get("saved_photo_bytes"):
+        if st.get("photo_bytes") or st.get("saved_photo_bytes") or has_design_video(st):
             if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_template"
@@ -5548,7 +5564,10 @@ def on_select_channel(c):
         # ===== ПУБЛИКАЦИЯ С ПРОВЕРКОЙ НА ТЕСТОВЫЙ КАНАЛ =====
         is_test = is_test_channel(channel_type)
         
-        if st.get("card_bytes"):
+        if st.get("designed_video_id"):
+            bot.send_video(target_channel, st["designed_video_id"], caption=caption_text, parse_mode="HTML", supports_streaming=True)
+            bot.answer_callback_query(c.id, "Видео опубликовано ✅")
+        elif st.get("card_bytes"):
             if is_test:
                 try:
                     watermarked_card = apply_watermark_logo_mn(st["card_bytes"])
@@ -5653,7 +5672,15 @@ def on_action(call):
             if not photo_to_send:
                 photo_to_send = st.get("photo_bytes")
             
-            if photo_to_send:
+            if st.get("designed_video_id"):
+                channel = os.getenv("CHANNEL_USERNAME", "").strip()
+                if not channel:
+                    bot.answer_callback_query(call.id, "Канал не настроен")
+                    return
+                if not channel.startswith("@"): channel = "@" + channel
+                bot.send_video(channel, st["designed_video_id"], caption=caption, parse_mode="HTML", supports_streaming=True)
+                bot.answer_callback_query(call.id, "Опубликовано ✅")
+            elif photo_to_send:
                 channel = os.getenv("CHANNEL_USERNAME", "").strip()
                 if channel and not channel.startswith("@"):
                     channel = "@" + channel
@@ -5718,6 +5745,71 @@ def on_publish_to_channel(c):
     )
 
 
+
+def has_design_video(st):
+    return bool(st.get("video_file_id") or (st.get("video_info") or {}).get("file_id")) and not st.get("photo_bytes")
+
+def render_template_video(st, watermark=None):
+    # Recover the static template as an alpha layer using two solid backgrounds.
+    # This preserves the existing typography, positions and gradient geometry.
+    tpl = st.get("template", "MN")
+    w, h = (STORY_W, STORY_H) if tpl == "FDR_STORY" else (TARGET_W, TARGET_H)
+    def layer(color):
+        buf = BytesIO()
+        Image.new("RGB", (w, h), color).save(buf, "PNG")
+        if tpl == "watermark":
+            result = buf
+        else:
+            result = make_card(buf.getvalue(), st.get("title", ""), tpl,
+                body_text=st.get("body_raw", ""), highlight_phrase=st.get("highlight_phrase", ""),
+                text_position=st.get("text_position", "top"), bold_phrase=st.get("bold_phrase", ""),
+                date=st.get("date", ""), place=st.get("place", ""), rubric=st.get("rubric", ""),
+                highlight_word=st.get("highlight_word", ""), highlight_color=st.get("highlight_color"),
+                is_yellow=st.get("is_yellow", False))
+        if watermark:
+            result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark](result.getvalue())
+        return np.asarray(Image.open(result).convert("RGB"), dtype=np.float32)
+    black, white = layer(0), layer(255)
+    alpha = np.clip(1 - np.mean(white-black, axis=2)/255, 0, 1)
+    rgb = np.clip(black / np.maximum(alpha[...,None], 1/255), 0, 255)
+    rgba = np.dstack((rgb, alpha*255)).astype(np.uint8)
+    with tempfile.TemporaryDirectory(prefix="template_video_") as tmp:
+        src, overlay, dest = [os.path.join(tmp, n) for n in ("source.mp4", "overlay.png", "result.mp4")]
+        with open(src, "wb") as f:
+            f.write(tg_file_bytes(st.get("video_file_id") or st["video_info"]["file_id"]))
+        Image.fromarray(rgba, "RGBA").save(overlay)
+        vh = 410 if tpl == "FDR_STORY" else h
+        vf = f"[0:v]scale={w}:{vh}:force_original_aspect_ratio=increase,crop={w}:{vh},setsar=1,fps=25"
+        if vh != h:
+            vf += f",pad={w}:{h}:0:0:black"
+        if tpl == "AM":
+            vf += ",split[base][blur];[blur]crop=iw:180:0:0,gblur=sigma=12[band];[base][band]overlay=0:0"
+        vf += "[v];[v][1:v]overlay=0:0:format=auto,format=yuv420p[out]"
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-filter_complex_threads", "1", "-i", src, "-i", overlay,
+               "-filter_complex", vf, "-map", "[out]", "-map", "0:a?", "-t", "60", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M", "-threads", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dest]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+        with open(dest, "rb") as f:
+            return f.read()
+
+def video_template_preview(uid, chat_id, watermark=None):
+    st = user_state[uid]
+    status = bot.send_message(chat_id, "⏳ Оформляю видео (до 60 секунд)…")
+    try:
+        data = render_template_video(st, watermark)
+        caption = build_caption_html(st.get("title", ""), st.get("body_raw", ""))
+        sent = send_video_with_retry(chat_id, data, caption=caption, parse_mode="HTML", reply_markup=preview_kb())
+        if not sent:
+            raise RuntimeError("Telegram не принял MP4")
+        st["designed_video_id"] = sent.video.file_id
+        st["step"] = "waiting_action"
+        st["card_bytes"] = None
+    except Exception:
+        logger.exception("Template video failed")
+        bot.send_message(chat_id, "❌ Не удалось оформить видео. Проверьте FFmpeg и размер исходника (до 20 МБ для скачивания через Telegram Bot API).", reply_markup=template_kb())
+    finally:
+        try: bot.delete_message(chat_id, status.message_id)
+        except Exception: pass
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("tpl:"))
 def on_tpl(c):
     uid = c.from_user.id
@@ -5737,12 +5829,13 @@ def on_tpl(c):
         return
     
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     st["template"] = tpl
     
     if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
         st["photo_bytes"] = st["saved_photo_bytes"]
     
-    has_photo = st.get("photo_bytes") is not None
+    has_photo = st.get("photo_bytes") is not None or has_design_video(st)
     
     if tpl in ["MN", "CHP", "MN_TG", "MN2"]:
         if has_photo:
@@ -5815,6 +5908,11 @@ def on_tpl(c):
             send_message_with_retry(c.message.chat.id, f"💜 Выбран шаблон <b>Пост ФДР</b>\n\n📸 Пришли фото:", parse_mode="HTML")
     
     elif tpl == "FDR_STORY":
+        if has_design_video(st) and st.get("title") and st.get("body_raw"):
+            user_state[uid] = st
+            bot.answer_callback_query(c.id, "Оформляю сторис")
+            video_template_preview(uid, c.message.chat.id)
+            return
         if has_photo:
             if st.get("title"):
                 st["step"] = "waiting_body_fdr"
@@ -5849,6 +5947,11 @@ def on_text_position(c):
     st["text_position"] = position
     position_text = "сверху" if position == "top" else "снизу"
     
+    if has_design_video(st) and st.get("title"):
+        bot.answer_callback_query(c.id, "Оформляю видео")
+        user_state[uid] = st
+        video_template_preview(uid, c.message.chat.id)
+        return
     if st.get("title") and st.get("photo_bytes"):
         try:
             card = make_card(st["photo_bytes"], st["title"], st.get("template", "MN"), 
@@ -5888,6 +5991,7 @@ def on_am2_text_position(c):
     st = user_state.get(uid) or {}
     st["text_position"] = position
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     
     if st.get("title") and st.get("photo_bytes"):
         st["step"] = "waiting_date_place_choice_am2"
@@ -5914,6 +6018,7 @@ def on_am2_date_place_choice(c):
     choice = c.data.split(":")[1]
     st = user_state.get(uid) or {}
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     if choice == "yes":
         st["step"] = "waiting_date_am2"
         user_state[uid] = st
@@ -5925,6 +6030,9 @@ def on_am2_date_place_choice(c):
         st["step"] = "waiting_highlight_word_am2"
         user_state[uid] = st
         try:
+            if has_design_video(st):
+                bot.send_message(c.message.chat.id, "✏️ Напиши слово для выделения цветом (или «-»).")
+                return
             card = create_poster_am2(st["photo_bytes"], st.get("title", ""), st.get("text_position", "top"), "", "", "", "", None, False)
             st["card_bytes"] = card.getvalue()
             user_state[uid] = st
@@ -5945,6 +6053,7 @@ def on_am2_color_select(c):
     color_key = c.data.split(":")[1]
     st = user_state.get(uid) or {}
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     if color_key == "none":
         st["highlight_word"] = ""
         st["highlight_color"] = None
@@ -5970,7 +6079,7 @@ def on_add_watermark(c):
     uid = c.from_user.id
     st = user_state.get(uid) or {}
     
-    if not st.get("photo_bytes") and not st.get("saved_photo_bytes"):
+    if not st.get("photo_bytes") and not st.get("saved_photo_bytes") and not has_design_video(st):
         bot.answer_callback_query(c.id, "⚠️ Нет фото для водяного знака")
         send_message_with_retry(c.message.chat.id, "⚠️ Не найдено фото.", reply_markup=main_menu_kb())
         return
@@ -6001,6 +6110,7 @@ def on_article_action(c):
         st["title"] = clean_title_for_card(title) if title else "Статья"
         st["body_raw"] = body
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_template"
         user_state[uid] = st
         
@@ -6320,7 +6430,7 @@ def on_direct_video_callback(c):
 # ОБРАБОТЧИКИ СООБЩЕНИЙ
 # =========================
 @bot.message_handler(content_types=["text", "photo", "video", "document", "audio", "animation", "voice", "video_note"], 
-                     func=lambda message: message.forward_from_chat is not None or (message.forward_from is not None))
+                     func=lambda message: bool(getattr(message, "forward_origin", None) or message.forward_from_chat or message.forward_from))
 def handle_forwarded_message(message):
     # Как в прежней стабильной версии: обрабатываем медиа полностью,
     # и только затем показываем кнопки действий.
@@ -6372,6 +6482,7 @@ def handle_forwarded_message(message):
     st["video_file_id"] = None
     st["media_group"] = {"photos": [], "videos": []}
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     
     if message.photo:
         try:
@@ -6466,6 +6577,7 @@ def handle_article_link(message):
         st["extracted_url"] = result.get("url", url)
         st["step"] = "waiting_extracted_article"
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         
         if result.get("title"):
             st["title"] = clean_title_for_card(result.get("title"))
@@ -6637,6 +6749,7 @@ def on_text(message):
         st["title"] = clean_title_for_card(title)
         st["body_raw"] = body
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_repost_action"
         user_state[uid] = st
         send_message_with_retry(message.chat.id,
@@ -6806,6 +6919,7 @@ def on_text(message):
             st["original_text"] = st['title']
         st["original_text_for_ai"] = st["original_text"]
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         
         st["step"] = "waiting_template"
         user_state[uid] = st
@@ -6825,6 +6939,7 @@ def on_text(message):
         st["original_text"] = text
         st["original_text_for_ai"] = text
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_date_place_choice_am2"
         user_state[uid] = st
         bot.reply_to(message, f"✅ Заголовок сохранён!\n\n📅 <b>Добавить дату и место?</b>", parse_mode="HTML", reply_markup=add_date_place_kb())
@@ -6833,6 +6948,7 @@ def on_text(message):
     if step == "waiting_date_am2":
         st["date"] = text
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_place_am2"
         user_state[uid] = st
         bot.reply_to(message, f"✅ Дата: {text}\n\n✏️ <b>Введи МЕСТО</b>:", parse_mode="HTML")
@@ -6841,9 +6957,13 @@ def on_text(message):
     if step == "waiting_place_am2":
         st["place"] = text
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_highlight_word_am2"
         user_state[uid] = st
         try:
+            if has_design_video(st):
+                bot.send_message(message.chat.id, "✏️ Напиши слово для выделения цветом (или «-»).")
+                return
             card = create_poster_am2(st["photo_bytes"], st.get("title", ""), st.get("text_position", "top"), st.get("date", ""), st.get("place", ""), "", "", None, False)
             st["card_bytes"] = card.getvalue()
             user_state[uid] = st
@@ -6860,6 +6980,7 @@ def on_text(message):
             st["highlight_color"] = None
             st["is_yellow"] = False
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
             st["step"] = "waiting_rubric_am2"
             user_state[uid] = st
             bot.reply_to(message, f"✏️ <b>Введи РУБРИКУ</b>:", parse_mode="HTML")
@@ -6868,6 +6989,7 @@ def on_text(message):
             if text.lower() in title:
                 st["temp_highlight_word"] = text
                 st["card_bytes"] = None
+                st.pop("designed_video_id", None)
                 st["step"] = "waiting_color_am2"
                 user_state[uid] = st
                 bot.reply_to(message, f"✅ Слово «{text}» <b>НАЙДЕНО</b>!\n\n🎨 <b>Выбери цвет:</b>", parse_mode="HTML", reply_markup=color_kb_am2())
@@ -6876,6 +6998,11 @@ def on_text(message):
         return
     
     if step == "waiting_rubric_am2":
+        if has_design_video(st):
+            st["rubric"] = text
+            user_state[uid] = st
+            video_template_preview(uid, message.chat.id)
+            return
         st["rubric"] = text
         st["step"] = "creating_am2"
         user_state[uid] = st
@@ -6900,12 +7027,18 @@ def on_text(message):
         st["original_text"] = text
         st["original_text_for_ai"] = text
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_highlight_phrase_fdr_post"
         user_state[uid] = st
         bot.reply_to(message, f"✅ Заголовок сохранён!\n\n✏️ Теперь отправь слова для выделения цветом (через пробел):", parse_mode="HTML")
         return
     
     if step == "waiting_highlight_phrase_fdr_post":
+        if has_design_video(st):
+            st["highlight_phrase"] = text
+            user_state[uid] = st
+            video_template_preview(uid, message.chat.id)
+            return
         st["highlight_phrase"] = text
         try:
             card = make_card(st["photo_bytes"], st["title"], "FDR_POST", highlight_phrase=st["highlight_phrase"])
@@ -6927,12 +7060,18 @@ def on_text(message):
         st["original_text"] = text
         st["original_text_for_ai"] = text
         st["card_bytes"] = None
+        st.pop("designed_video_id", None)
         st["step"] = "waiting_body_fdr"
         user_state[uid] = st
         bot.reply_to(message, f"✅ Заголовок сохранён!\n\n✏️ Теперь отправь основной текст для сторис:", parse_mode="HTML")
         return
     
     if step == "waiting_body_fdr":
+        if has_design_video(st):
+            st["body_raw"] = text
+            user_state[uid] = st
+            video_template_preview(uid, message.chat.id)
+            return
         try:
             card = make_card_fdr_story(st["photo_bytes"], st["title"], text)
             st["card_bytes"] = card.getvalue()
@@ -7032,6 +7171,9 @@ def on_photo_or_document(message):
         user_state[uid] = st
         bot.reply_to(message, "📝 Выберите заголовок для видео:", reply_markup=direct_video_title_kb(bool(st["direct_video_title"])))
         return
+    if message.video and message.caption:
+        handle_forwarded_message(message)
+        return
     step = st.get("step")
     
     if step == "waiting_photo_first" or step == "waiting_photo" or step == "waiting_photo_am2" or step == "waiting_photo_fdr_post" or step == "waiting_photo_fdr_story":
@@ -7048,6 +7190,7 @@ def on_photo_or_document(message):
                 st["media_group"] = st.get("media_group", {"photos": [], "videos": []})
                 st["media_group"]["photos"].append(photo_bytes)
                 st["card_bytes"] = None
+                st.pop("designed_video_id", None)
                 
                 if message.caption:
                     st["original_text"] = message.caption
@@ -7075,6 +7218,7 @@ def on_photo_or_document(message):
                 st["media_group"] = st.get("media_group", {"photos": [], "videos": []})
                 st["media_group"]["videos"].append(video_info)
                 st["card_bytes"] = None
+                st.pop("designed_video_id", None)
                 
                 if message.caption:
                     st["original_text"] = message.caption
@@ -7117,6 +7261,7 @@ def on_photo_or_document(message):
             st["media_group"] = st.get("media_group", {"photos": [], "videos": []})
             st["media_group"]["photos"].append(photo_bytes)
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
             
             if message.caption:
                 st["original_text"] = message.caption
@@ -7136,6 +7281,7 @@ def on_photo_or_document(message):
             st["media_group"] = st.get("media_group", {"photos": [], "videos": []})
             st["media_group"]["videos"].append(video_info)
             st["card_bytes"] = None
+            st.pop("designed_video_id", None)
             if message.caption:
                 st["original_text"] = message.caption
                 st["original_text_for_ai"] = message.caption
@@ -7219,6 +7365,7 @@ def cmd_post(message):
     st["photo_bytes"] = None
     st["saved_photo_bytes"] = None
     st["card_bytes"] = None
+    st.pop("designed_video_id", None)
     st["template"] = "MN"
     st["text_position"] = TEXT_POSITION_TOP
     user_state[uid] = st
