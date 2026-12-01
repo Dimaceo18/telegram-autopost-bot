@@ -1105,6 +1105,11 @@ def draw_rubric_top_center_am2(draw, rubric: str, highlight_color, is_yellow: bo
     draw.text((text_x, text_y), rubric_text, font=font_rubric, fill=text_color)
     return rect_y + rect_h
 
+# Photo and video templates share the same brightness settings.
+def template_brightness(img, factor):
+    return ImageEnhance.Brightness(img).enhance(factor)
+
+
 def create_poster_am2(image_bytes: bytes, title_text: str, text_position: str,
                       date: str = "", place: str = "", rubric: str = "",
                       highlight_word: str = "", highlight_color: tuple = None, is_yellow: bool = False) -> BytesIO:
@@ -1114,7 +1119,7 @@ def create_poster_am2(image_bytes: bytes, title_text: str, text_position: str,
     img = Image.open(BytesIO(image_bytes)).convert("RGB")
     img = crop_to_4x5(img)
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Brightness(img).enhance(BRIGHTNESS_FACTOR)
+    img = template_brightness(img, BRIGHTNESS_FACTOR)
     if text_position == "top":
         img = apply_gradient_direction(img, "top", GRADIENT_HEIGHT_PCT, GRADIENT_MAX_ALPHA)
     else:
@@ -1245,7 +1250,7 @@ def make_card_mn(photo_bytes: bytes, title_text: str, text_position: str = TEXT_
     img = Image.open(BytesIO(photo_bytes)).convert("RGB")
     img = crop_to_4x5(img)
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Brightness(img).enhance(0.55)
+    img = template_brightness(img, 0.55)
     if text_position == TEXT_POSITION_TOP:
         img = apply_top_gradient(img, height_pct=CHP_GRADIENT_PCT * 0.75, max_alpha=165)
     else:
@@ -1309,7 +1314,7 @@ def make_card_mn2(photo_bytes: bytes, title_text: str, text_position: str = TEXT
     img = Image.open(BytesIO(photo_bytes)).convert("RGB")
     img = crop_to_4x5(img)
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Brightness(img).enhance(0.55)
+    img = template_brightness(img, 0.55)
     if text_position == TEXT_POSITION_TOP:
         img = apply_top_gradient(img, height_pct=CHP_GRADIENT_PCT * 0.75, max_alpha=165)
     else:
@@ -1412,7 +1417,7 @@ def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT
     img = Image.open(BytesIO(photo_bytes)).convert("RGB")
     img = crop_to_4x5(img)
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Brightness(img).enhance(0.85)
+    img = template_brightness(img, 0.85)
     if text_position == TEXT_POSITION_TOP:
         img = apply_top_gradient(img, height_pct=CHP_GRADIENT_PCT, max_alpha=220)
     else:
@@ -1556,7 +1561,7 @@ def make_card_fdr_post(photo_bytes: bytes, title_text: str, highlight_phrase: st
     img = Image.open(BytesIO(photo_bytes)).convert("RGB")
     img = crop_to_4x5(img)
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Brightness(img).enhance(0.85)
+    img = template_brightness(img, 0.85)
     img = apply_bottom_gradient(img, height_pct=CHP_GRADIENT_PCT, max_alpha=220)
     draw = ImageDraw.Draw(img)
     margin_x = int(img.width * 0.06)
@@ -5771,6 +5776,7 @@ def render_template_video(st, watermark=None):
         return np.asarray(Image.open(result).convert("RGB"), dtype=np.float32)
     black, white = layer(0), layer(255)
     alpha = np.clip(1 - np.mean(white-black, axis=2)/255, 0, 1)
+    alpha[alpha < 2/255] = 0
     rgb = np.clip(black / np.maximum(alpha[...,None], 1/255), 0, 255)
     rgba = np.dstack((rgb, alpha*255)).astype(np.uint8)
     with tempfile.TemporaryDirectory(prefix="template_video_") as tmp:
