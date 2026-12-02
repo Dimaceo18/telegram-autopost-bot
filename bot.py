@@ -5760,54 +5760,65 @@ def has_design_video(st):
     return bool(st.get("video_file_id") or (st.get("video_info") or {}).get("file_id")) and not st.get("photo_bytes")
 
 def render_template_video(st, watermark=None):
-    # Recover the static template as an alpha layer using two solid backgrounds.
-    # This preserves the existing typography, positions and gradient geometry.
+    # Use the actual photo renderer for every video frame, not an inferred overlay.
     tpl = st.get("template", "MN")
     w, h = (STORY_W, STORY_H) if tpl == "FDR_STORY" else (TARGET_W, TARGET_H)
-    def layer(color):
-        buf = BytesIO()
-        Image.new("RGB", (w, h), color).save(buf, "PNG")
-        if tpl == "watermark":
-            result = buf
-        else:
-            result = make_card(buf.getvalue(), st.get("title", ""), tpl,
-                body_text=st.get("body_raw", ""), highlight_phrase=st.get("highlight_phrase", ""),
-                text_position=st.get("text_position", "top"), bold_phrase=st.get("bold_phrase", ""),
-                date=st.get("date", ""), place=st.get("place", ""), rubric=st.get("rubric", ""),
-                highlight_word=st.get("highlight_word", ""), highlight_color=st.get("highlight_color"),
-                is_yellow=st.get("is_yellow", False))
-        if watermark:
-            result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark](result.getvalue())
-        return np.asarray(Image.open(result).convert("RGB"), dtype=np.float32)
-    token = _video_keep_brightness.set(tpl not in ("MN", "MN2"))
-    try:
-        black, white = layer(0), layer(255)
-    finally:
-        _video_keep_brightness.reset(token)
-    alpha = np.clip(1 - np.mean(white-black, axis=2)/255, 0, 1)
-    alpha[alpha < 2/255] = 0
-    rgb = np.clip(black / np.maximum(alpha[...,None], 1/255), 0, 255)
-    rgba = np.dstack((rgb, alpha*255)).astype(np.uint8)
-    if tpl == "AM" and not watermark:
-        # Guarantee full transparency outside the AM title band.
-        rgba[int(h * AM_TOP_BLUR_PCT):, :, :] = 0
-    logger.info("VIDEO TEMPLATE v3: %s, alpha center=%s, alpha bottom=%s", tpl,
-                int(rgba[h//2, w//2, 3]), int(rgba[h-1, w//2, 3]))
+    vh = 410 if tpl == "FDR_STORY" else h
+    logger.info("VIDEO TEMPLATE v4 PHOTO PARITY: %s", tpl)
     with tempfile.TemporaryDirectory(prefix="template_video_") as tmp:
-        src, overlay, dest = [os.path.join(tmp, n) for n in ("source.mp4", "overlay.png", "result.mp4")]
+        src, dest = [os.path.join(tmp, n) for n in ("source.mp4", "result.mp4")]
         with open(src, "wb") as f:
             f.write(tg_file_bytes(st.get("video_file_id") or st["video_info"]["file_id"]))
-        Image.fromarray(rgba, "RGBA").save(overlay)
-        vh = 410 if tpl == "FDR_STORY" else h
-        vf = f"[0:v]scale={w}:{vh}:force_original_aspect_ratio=increase,crop={w}:{vh},setsar=1,fps=25,format=yuv420p"
-        if vh != h:
-            vf += f",pad={w}:{h}:0:0:black"
-        if tpl == "AM":
-            vf += f",split[base][blur];[blur]crop=iw:{int(h * AM_TOP_BLUR_PCT)}:0:0,gblur=sigma={AM_BLUR_RADIUS}[band];[base][band]overlay=0:0:format=yuv420"
-        vf += "[v];[1:v]format=yuva420p[graphics];[v][graphics]overlay=0:0:format=yuv420:alpha=straight,format=yuv420p[out]"
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-filter_complex_threads", "1", "-i", src, "-i", overlay,
-               "-filter_complex", vf, "-map", "[out]", "-map", "0:a?", "-t", "60", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M", "-threads", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dest]
-        subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+        decoder = encoder = None
+        token = _video_keep_brightness.set(False)
+        try:
+            with open(os.path.join(tmp, "decode.log"), "w+b") as de, open(os.path.join(tmp, "encode.log"), "w+b") as ee:
+                decoder = subprocess.Popen(["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "2", "-i", src,
+                    "-t", "60", "-an", "-vf", f"scale={w}:{vh}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{vh},setsar=1,fps=25",
+                    "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", "pipe:1"], stdout=subprocess.PIPE, stderr=de)
+                encoder = subprocess.Popen(["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", f"{w}x{h}", "-r", "25", "-i", "pipe:0", "-i", src, "-map", "0:v:0", "-map", "1:a?", "-t", "60", "-shortest",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M", "-threads", "2",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dest], stdin=subprocess.PIPE, stderr=ee)
+                frame_size = w * vh * 3
+                count = 0
+                while count < 1500:
+                    raw = decoder.stdout.read(frame_size)
+                    if not raw:
+                        break
+                    if len(raw) != frame_size:
+                        raise RuntimeError("Incomplete decoded video frame")
+                    buf = BytesIO()
+                    Image.frombytes("RGB", (w, vh), raw).save(buf, "PNG", compress_level=0)
+                    result = buf if tpl == "watermark" else make_card(buf.getvalue(), st.get("title", ""), tpl,
+                        body_text=st.get("body_raw", ""), highlight_phrase=st.get("highlight_phrase", ""),
+                        text_position=st.get("text_position", "top"), bold_phrase=st.get("bold_phrase", ""),
+                        date=st.get("date", ""), place=st.get("place", ""), rubric=st.get("rubric", ""),
+                        highlight_word=st.get("highlight_word", ""), highlight_color=st.get("highlight_color"),
+                        is_yellow=st.get("is_yellow", False))
+                    if watermark:
+                        result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark](result.getvalue())
+                    with Image.open(result) as rendered:
+                        encoder.stdin.write(rendered.convert("RGB").tobytes())
+                    count += 1
+                encoder.stdin.close()
+                if decoder.wait(timeout=30) or not count:
+                    de.seek(0)
+                    raise RuntimeError("Video decode failed: " + de.read().decode(errors="replace"))
+                if encoder.wait(timeout=120):
+                    ee.seek(0)
+                    raise RuntimeError("Video encode failed: " + ee.read().decode(errors="replace"))
+                logger.info("VIDEO TEMPLATE v4: %s rendered %d frames", tpl, count)
+        finally:
+            _video_keep_brightness.reset(token)
+            for proc in (decoder, encoder):
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    for stream in (proc.stdin, proc.stdout):
+                        if stream is not None and not stream.closed:
+                            stream.close()
         with open(dest, "rb") as f:
             return f.read()
 
