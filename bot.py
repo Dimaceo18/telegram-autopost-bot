@@ -18,6 +18,7 @@ from io import BytesIO
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, urljoin
 from collections import defaultdict
+from contextvars import ContextVar
 
 import requests
 import httpx
@@ -1105,8 +1106,12 @@ def draw_rubric_top_center_am2(draw, rubric: str, highlight_color, is_yellow: bo
     draw.text((text_x, text_y), rubric_text, font=font_rubric, fill=text_color)
     return rect_y + rect_h
 
-# Photo and video templates share the same brightness settings.
+# Disable global dimming only while building non-MN video overlays.
+_video_keep_brightness = ContextVar("video_keep_brightness", default=False)
+
 def template_brightness(img, factor):
+    if _video_keep_brightness.get():
+        return img
     return ImageEnhance.Brightness(img).enhance(factor)
 
 
@@ -5774,7 +5779,11 @@ def render_template_video(st, watermark=None):
         if watermark:
             result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark](result.getvalue())
         return np.asarray(Image.open(result).convert("RGB"), dtype=np.float32)
-    black, white = layer(0), layer(255)
+    token = _video_keep_brightness.set(tpl not in ("MN", "MN2"))
+    try:
+        black, white = layer(0), layer(255)
+    finally:
+        _video_keep_brightness.reset(token)
     alpha = np.clip(1 - np.mean(white-black, axis=2)/255, 0, 1)
     alpha[alpha < 2/255] = 0
     rgb = np.clip(black / np.maximum(alpha[...,None], 1/255), 0, 255)
@@ -6355,7 +6364,7 @@ def render_direct_video(uid, chat_id):
                     draw.text((int(w * .06), y), line, font=font, fill="white")
                     y += line_h + 2
                 layer.save(overlay)
-            vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,eq=brightness=-0.035"
+            vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
             if overlay.exists():
                 cmd += ["-loop", "1", "-i", str(overlay)]
