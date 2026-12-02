@@ -5788,18 +5788,23 @@ def render_template_video(st, watermark=None):
     alpha[alpha < 2/255] = 0
     rgb = np.clip(black / np.maximum(alpha[...,None], 1/255), 0, 255)
     rgba = np.dstack((rgb, alpha*255)).astype(np.uint8)
+    if tpl == "AM" and not watermark:
+        # Guarantee full transparency outside the AM title band.
+        rgba[int(h * AM_TOP_BLUR_PCT):, :, :] = 0
+    logger.info("VIDEO TEMPLATE v3: %s, alpha center=%s, alpha bottom=%s", tpl,
+                int(rgba[h//2, w//2, 3]), int(rgba[h-1, w//2, 3]))
     with tempfile.TemporaryDirectory(prefix="template_video_") as tmp:
         src, overlay, dest = [os.path.join(tmp, n) for n in ("source.mp4", "overlay.png", "result.mp4")]
         with open(src, "wb") as f:
             f.write(tg_file_bytes(st.get("video_file_id") or st["video_info"]["file_id"]))
         Image.fromarray(rgba, "RGBA").save(overlay)
         vh = 410 if tpl == "FDR_STORY" else h
-        vf = f"[0:v]scale={w}:{vh}:force_original_aspect_ratio=increase,crop={w}:{vh},setsar=1,fps=25"
+        vf = f"[0:v]scale={w}:{vh}:force_original_aspect_ratio=increase,crop={w}:{vh},setsar=1,fps=25,format=yuv420p"
         if vh != h:
             vf += f",pad={w}:{h}:0:0:black"
         if tpl == "AM":
-            vf += ",split[base][blur];[blur]crop=iw:180:0:0,gblur=sigma=12[band];[base][band]overlay=0:0"
-        vf += "[v];[v][1:v]overlay=0:0:format=auto,format=yuv420p[out]"
+            vf += f",split[base][blur];[blur]crop=iw:{int(h * AM_TOP_BLUR_PCT)}:0:0,gblur=sigma={AM_BLUR_RADIUS}[band];[base][band]overlay=0:0:format=yuv420"
+        vf += "[v];[1:v]format=yuva420p[graphics];[v][graphics]overlay=0:0:format=yuv420:alpha=straight,format=yuv420p[out]"
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-filter_complex_threads", "1", "-i", src, "-i", overlay,
                "-filter_complex", vf, "-map", "[out]", "-map", "0:a?", "-t", "60", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M", "-threads", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dest]
         subprocess.run(cmd, check=True, capture_output=True, timeout=300)
