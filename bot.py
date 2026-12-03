@@ -4506,6 +4506,9 @@ def crop_watermark_kb():
 
 
 def _media_watermark_layer(w, h, kind, raised=False):
+    # MN uses the same centered watermark in crop and standalone modes.
+    if kind == "mn":
+        raised = False
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     if kind == "logo_mn":
         with Image.open("logomn.png") as source:
@@ -4561,11 +4564,15 @@ def _crop_video_bytes(data, w, h, watermark=None, raised=True):
         else:
             vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
         if watermark:
-            _media_watermark_layer(w,h,watermark,raised).save(overlay)
+            layer = _media_watermark_layer(w,h,watermark,raised)
+            if not layer.getchannel("A").getbbox():
+                raise RuntimeError("Водяной знак пуст: проверьте шрифт или логотип")
+            layer.save(overlay)
+            logger.info("CROP WATERMARK: %s size=%sx%s alpha=%s", watermark, w, h, layer.getchannel("A").getextrema())
         for rate in ("2200k", "1300k", "750k", "450k"):
             cmd = ["ffmpeg","-hide_banner","-loglevel","error","-nostdin","-y","-i",source]
             if watermark:
-                cmd += ["-i",overlay,"-filter_complex_threads","1","-filter_complex",f"[0:v]{vf}[base];[base][1:v]overlay=0:0:format=rgb[v]","-map","[v]"]
+                cmd += ["-i",overlay,"-filter_complex_threads","1","-filter_complex",f"[0:v]{vf}[base];[base]format=rgb24[bg];[1:v]format=rgba[wm];[bg][wm]overlay=0:0:format=rgb:alpha=straight:repeatlast=1[v]","-map","[v]"]
             else:
                 cmd += ["-vf",vf,"-map","0:v:0"]
             cmd += ["-map","0:a?","-t","120","-c:v","libx264","-threads","2","-preset","veryfast","-b:v",rate,"-maxrate",rate,"-bufsize","2500k","-pix_fmt","yuv420p","-c:a","aac","-b:a","80k","-movflags","+faststart",target]
