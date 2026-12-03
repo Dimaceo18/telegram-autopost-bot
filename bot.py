@@ -1469,63 +1469,54 @@ def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
     img = apply_top_blur_band(img)
     draw = ImageDraw.Draw(img)
-    margin_x = int(img.width * 0.055)
+    # AM: prioritize large type and full-width lines, as in the reference.
+    margin_x = int(img.width * 0.025)
     band_h = int(img.height * AM_TOP_BLUR_PCT)
     safe_w = img.width - 2 * margin_x
-    
     text = (clean_title or "").strip().upper()
-    
-    text_zone_top = int(band_h * 0.12)
-    text_zone_bottom = int(band_h * 0.12)
-    text_zone_h = max(1, band_h - text_zone_top - text_zone_bottom)
-    
-    # AM only: three words per line, four when all are short.
-    # Balance the lines without dropping any words, even for unusually long titles.
+    text_zone_top = int(band_h * 0.10)
+    text_zone_h = band_h - 2 * text_zone_top
     words = text.split() or [" "]
+
+    # Try all balanced layouts up to five lines; no rigid word limit.
+    # Use the largest common font that fits, then prefer fuller lines.
     from functools import lru_cache
-
-    @lru_cache(maxsize=None)
-    def partition(pos, remaining):
-        if remaining == 0:
-            return (0, []) if pos == len(words) else None
-        if not remaining <= len(words)-pos <= remaining*4:
-            return None
-        best = None
-        for n in range(1, min(4, len(words) - pos) + 1):
-            group = words[pos:pos+n]
-            if n == 4 and not all(len(w.strip(".,:;!?«»")) <= 5 for w in group):
-                continue
-            tail = partition(pos+n, remaining-1)
-            if tail is None:
-                continue
-            line = " ".join(group)
-            cost = (len(line) - 16) ** 2 + (3-n)**2 * 8 + tail[0]
-            if best is None or cost < best[0]:
-                best = (cost, [line] + tail[1])
-        return best
-
-    preferred = min(5, max(1, (len(words)+2)//3))
-    # Prefer 3–5 lines for long titles; allow extra lines only when needed
-    # to preserve the entire title and the word limit.
-    candidates = [preferred] + list(range(preferred-1, 0, -1)) + list(range(preferred+1, len(words)+1))
-    for count in candidates:
-        layout = partition(0, count)
-        if layout is not None:
-            lines = layout[1]
-            break
-
-    for size in range(int(img.height * 0.060), 0, -1):
+    for size in range(int(img.height * 0.085), 0, -1):
         font = load_font(FONT_AM, size)
-        boxes = [draw.textbbox((0, 0), ln, font=font) for ln in lines]
-        heights = [bb[3]-bb[1] for bb in boxes]
-        spacing = max(1, int(size * 0.16))
-        total_h = sum(heights) + spacing * (len(lines)-1)
-        if total_h <= text_zone_h and all(bb[2]-bb[0] <= safe_w for bb in boxes):
+        spacing = max(2, int(size * 0.18))
+        @lru_cache(maxsize=None)
+        def metrics(i, j):
+            line = " ".join(words[i:j])
+            bb = draw.textbbox((0, 0), line, font=font)
+            return line, bb, bb[2]-bb[0], bb[3]-bb[1]
+        @lru_cache(maxsize=None)
+        def layout(i, remaining, height_left):
+            if remaining == 0:
+                return (0, []) if i == len(words) else None
+            best = None
+            for j in range(i+1, len(words)-remaining+2):
+                line, bb, width, height = metrics(i, j)
+                used = height + (spacing if remaining > 1 else 0)
+                if width > safe_w or used > height_left:
+                    continue
+                tail = layout(j, remaining-1, height_left-used)
+                if tail is None:
+                    continue
+                cost = (safe_w-width)**2 + tail[0]
+                if best is None or cost < best[0]:
+                    best = (cost, [(line, bb, width, height)] + tail[1])
+            return best
+        options = [layout(0, n, text_zone_h) for n in range(1, min(5, len(words))+1)]
+        options = [v for v in options if v is not None]
+        if options:
+            rows = min(options, key=lambda v: v[0])[1]
             break
-
-    y = text_zone_top + max(0, (text_zone_h-total_h)//2)
-    for ln, bb, lh in zip(lines, boxes, heights):
-        x = (img.width - (bb[2]-bb[0])) // 2 - bb[0]
+    else:
+        raise ValueError("AM title cannot fit without clipping")
+    total_h = sum(row[3] for row in rows) + spacing * (len(rows)-1)
+    y = text_zone_top + (text_zone_h-total_h)//2
+    for ln, bb, width, lh in rows:
+        x = (img.width-width)//2 - bb[0]
         draw.text((x, y-bb[1]), ln, font=font, fill="white")
         y += lh + spacing
 
