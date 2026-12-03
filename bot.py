@@ -1811,7 +1811,7 @@ def apply_watermark_probnym(photo_bytes: bytes) -> BytesIO:
         return BytesIO(photo_bytes)
 
 def apply_watermark_logo_mn(photo_bytes: bytes) -> BytesIO:
-    """Наносит логотип MN в правом верхнем углу с прозрачностью 15% и размером 10% от ширины фото"""
+    """Наносит логотип MN в правом верхнем углу с прозрачностью 15% и размером 40% от ширины фото"""
     try:
         img = Image.open(BytesIO(photo_bytes)).convert("RGBA")
         img_width, img_height = img.size
@@ -1823,7 +1823,7 @@ def apply_watermark_logo_mn(photo_bytes: bytes) -> BytesIO:
         
         logo = Image.open(logo_path).convert("RGBA")
         
-        logo_size = int(img_width * 0.10)
+        logo_size = int(img_width * 0.40)
         logo_width, logo_height = logo.size
         
         if logo_width > logo_height:
@@ -4513,8 +4513,9 @@ def _media_watermark_layer(w, h, kind, raised=False):
     if kind == "logo_mn":
         with Image.open("logomn.png") as source:
             logo = source.convert("RGBA")
-        size = max(1, int(w * .10))
-        logo.thumbnail((size, size), Image.Resampling.LANCZOS)
+        size = max(1, int(w * .40))
+        scale = size / max(logo.size)
+        logo = logo.resize((max(1, round(logo.width * scale)), max(1, round(logo.height * scale))), Image.Resampling.LANCZOS)
         logo.putalpha(logo.getchannel("A").point(lambda p: int(p * .15)))
         x = (w-logo.width)//2 if raised else max(0, w-logo.width-20)
         y = int(h*.30-logo.height/2) if raised else 20
