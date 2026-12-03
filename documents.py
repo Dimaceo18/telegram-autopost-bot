@@ -46,6 +46,39 @@ def generate(c,o):
   save(wb,name)
  return files
 
+FIELDS={'name':'Краткое название','full':'Полное юридическое название','address':'Юридический адрес','unp':'УНП','iban':'Расчётный счёт','bank':'Банк','bic':'БИК','role':'Должность подписанта (именительный падеж)','sign':'Фамилия И.О. подписанта','sign_clause':'Фраза после «в лице» (например: директора Иванова И.И., действующего на основании Устава)'}
+def parse_requisites(text):
+ c={}; addresses=[]
+ for key,pattern in {'unp':r'(?:УНП|УНН)\s*[:№]?\s*(\d{9})(?!\d)','okpo':r'ОКПО\s*[:№]?\s*(\d{8,12})(?!\d)','iban':r'(?<![A-Z0-9])(BY(?:[ \t]*[A-Z0-9]){26})(?![A-Z0-9])','bic':r'(?:БИК|BIC|SWIFT)\s*[:№]?\s*([A-Z0-9]{8})(?![A-Z0-9])'}.items():
+  m=re.search(pattern,text,re.I)
+  if m:c[key]=re.sub(r'\s+','',m.group(1)).upper()
+ for raw in text.splitlines():
+  line=raw.strip(' #*\t'); low=line.lower()
+  if not line:continue
+  if re.match(r'^(?:юр(?:идический)?[. ]*адрес|адрес банка|адрес)\s*:',line,re.I) or re.match(r'^\d{6}\b',line) or re.match(r'^(?:г\.\s*|город\s+|республика беларусь)',line,re.I):
+   val=re.sub(r'^(?:юр(?:идический)?[. ]*адрес|адрес банка|адрес)\s*:\s*','',line,flags=re.I)
+   if low.startswith('адрес банка'):c['bank_address']=val
+   elif low.startswith('юр'):c['address']=val
+   else:addresses.append(val)
+   continue
+  if re.search(r'банк|приорбанк|^цбу\b',line,re.I) and not re.search(r'^(?:БИК|BIC|SWIFT|Р/с|IBAN)',line,re.I):
+   c.setdefault('bank',re.sub(r'^банк\s*:\s*','',line,flags=re.I));continue
+  if re.search(r'^(?:УНП|УНН|ОКПО|Р/с|IBAN|БИК|BIC|SWIFT|BY[0-9])',line,re.I):continue
+  if re.match(r'^(?:ООО|ОАО|ЗАО|ИП|УП|ЧУП|ОДО|Общество с|Индивидуальный предприниматель)\b',line,re.I):
+   c.setdefault('full',line);c.setdefault('name',line);continue
+  if re.search(r'директор|подписант|доверенност|устав',line,re.I):continue
+  c.setdefault('name',line)
+ if addresses:
+  if 'address' not in c:c['address']=addresses.pop(0)
+  if addresses:c.setdefault('bank_address',addresses[0])
+ return c
+
+def valid_field(key,value):
+ if key in ('iban','bic'):value=re.sub(r'\s+','',value).upper()
+ patterns={'unp':r'\d{9}','iban':r'BY[A-Z0-9]{26}','bic':r'[A-Z0-9]{8}'}
+ if not value or (key in patterns and not re.fullmatch(patterns[key],value)):raise ValueError('Проверьте поле: '+FIELDS[key])
+ return value
+
 def install(bot, main_menu, clear_state):
  from telebot.types import ReplyKeyboardMarkup, KeyboardButton
  states={}
@@ -57,6 +90,11 @@ def install(bot, main_menu, clear_state):
   s['step']='client'; say(m,'Выберите контрагента:',[NEW]+names)
  def pick_tariff(m,s):
   s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
+ def next_field(m,s):
+  c=s['client']; missing=next((k for k in FIELDS if not c.get(k)),None)
+  if missing:
+   s['step']='missing';s['field']=missing;say(m,'Укажите: '+FIELDS[missing]);return
+  s['step']='save';say(m,'Проверьте реквизиты:\n'+'\n'.join(FIELDS.get(k,{'okpo':'ОКПО','bank_address':'Адрес банка'}.get(k,k))+': '+v for k,v in c.items()),['Сохранить','Исправить'])
  def match(m):return m.text in (BTN,'/documents') or (m.from_user.id in states and allowed(m) and not getattr(m,'forward_origin',None) and not getattr(m,'forward_from_chat',None))
  @bot.message_handler(content_types=['text'],func=match)
  def handle(m):
@@ -70,18 +108,18 @@ def install(bot, main_menu, clear_state):
   try:
    if step=='client':
     if text==NEW:
-     s['step']='new'; say(m,'Введите 10 строк:\nКраткое название\nПолное название\nЮридический адрес\nУНП\nIBAN\nБанк\nБИК\nДолжность (именительный падеж)\nФамилия И.О.\nФраза после «в лице» (например: директора Иванова И.И., действующего на основании Устава)');return
+     s['step']='new'; say(m,'Пришлите реквизиты одним сообщением в свободном формате.');return
     with db() as con:r=con.execute('SELECT data FROM clients WHERE name=?',(text,)).fetchone()
     if not r:raise ValueError('Выберите клиента из списка')
     s['client']=json.loads(r[0]);pick_tariff(m,s)
    elif step=='new':
-    keys='name full address unp iban bank bic role sign sign_clause'.split(); parts=[x.strip() for x in text.splitlines() if x.strip()]
-    if len(parts)!=10:raise ValueError('Нужно ровно 10 строк')
-    c=dict(zip(keys,parts));c['iban']=c['iban'].replace(' ','').upper();c['bic']=c['bic'].upper()
-    if not re.fullmatch(r'\d{9}',c['unp']) or not re.fullmatch(r'BY[A-Z0-9]{26}',c['iban']) or not re.fullmatch(r'[A-Z0-9]{8}',c['bic']):raise ValueError('Проверьте УНП, IBAN и БИК')
-    s['client']=c;s['step']='save';say(m,'Проверьте реквизиты:\n'+'\n'.join(c.values()),['Сохранить', 'Исправить'])
+    c=parse_requisites(text)
+    if not c:raise ValueError('Не удалось распознать реквизиты')
+    s['client']=c;next_field(m,s)
+   elif step=='missing':
+    key=s['field'];s['client'][key]=valid_field(key,text);next_field(m,s)
    elif step=='save':
-    if text=='Исправить':s['step']='new';say(m,'Введите заново все 10 строк');return
+    if text=='Исправить':s['step']='new';say(m,'Пришлите исправленные реквизиты одним сообщением');return
     if text!='Сохранить':raise ValueError('Подтвердите сохранение')
     c=s['client'];
     with db() as con:con.execute('INSERT OR REPLACE INTO clients VALUES (?,?)',(c['name'],json.dumps(c,ensure_ascii=False)))
