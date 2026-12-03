@@ -3391,7 +3391,8 @@ def on_watermark_type(c):
     if has_design_video(st):
         safe_answer_callback_query(c.id, "Наношу водяной знак")
         if not st.get("designed_video_id"):
-            st["template"] = "watermark"
+            _send_plain_video_watermark(c.message.chat.id, st.get("video_file_id") or st["video_info"]["file_id"], wm_type)
+            return
         user_state[uid] = st
         video_template_preview(uid, c.message.chat.id, wm_type)
         return
@@ -3400,7 +3401,7 @@ def on_watermark_type(c):
         st["watermark_type"] = wm_type
         st["step"] = "waiting_watermark_photo"
         user_state[uid] = st
-        send_message_with_retry(c.message.chat.id, f"✅ Выбран водяной знак. Отправь фото:", parse_mode="HTML")
+        send_message_with_retry(c.message.chat.id, f"✅ Выбран водяной знак. Отправь фото или видео:", parse_mode="HTML")
         safe_answer_callback_query(c.id)
         return
     
@@ -4470,11 +4471,11 @@ def _slideshow_worker(chat_id, uid, st, fmt, mode, count, audio_type):
 # =========================
 # ОБРЕЗКА МЕДИА ПО ФОРМАТУ
 # =========================
-CROP_FORMATS = {"4x5": (720, 900), "9x16": (720, 1280), "square": (720, 720)}
+CROP_FORMATS = {"4x5": (720, 900), "9x16": (720, 1280), "square": (720, 720), "original": (None, None)}
 
 def crop_format_kb():
     kb = InlineKeyboardMarkup(row_width=2)
-    for label, key in (("📱 4:5", "4x5"), ("📱 9:16", "9x16"), ("⬜ Квадрат 1:1", "square")):
+    for label, key in (("📱 4:5", "4x5"), ("📱 9:16", "9x16"), ("⬜ Квадрат 1:1", "square"), ("🔄 Оставить тот же размер (переформатировать)", "original")):
         kb.add(InlineKeyboardButton(label, callback_data=f"crop:{key}"))
     kb.add(InlineKeyboardButton("❌ Отмена", callback_data="crop:cancel"))
     return kb
@@ -4496,43 +4497,90 @@ def _start_crop(chat_id, uid):
     user_state[uid] = st
     send_message_with_retry(chat_id, f"✂️ Найдено фото: {len(photos)}, видео: {len(videos)}. Выберите формат обрезки:", reply_markup=crop_format_kb())
 
-def _crop_photo_bytes(data, w, h):
-    with Image.open(BytesIO(data)) as im:
-        im = crop_to_ratio(im.convert("RGB"), w, h).resize((w, h), Image.Resampling.LANCZOS)
+def crop_watermark_kb():
+    kb = InlineKeyboardMarkup(row_width=1)
+    for label, key in (("📰 МН (MINSK NEWS)", "mn"), ("🚨 ЧП (Минск ЧП)", "chp"),
+                       ("🖼️ ЛОГО MN", "logo_mn"), ("➖ Без водяного знака", "none"), ("◀️ Назад", "back"), ("❌ Отмена", "cancel")):
+        kb.add(InlineKeyboardButton(label, callback_data="cropwm:" + key))
+    return kb
+
+
+def _media_watermark_layer(w, h, kind, raised=False):
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    if kind == "logo_mn":
+        with Image.open("logomn.png") as source:
+            logo = source.convert("RGBA")
+        size = max(1, int(w * .10))
+        logo.thumbnail((size, size), Image.Resampling.LANCZOS)
+        logo.putalpha(logo.getchannel("A").point(lambda p: int(p * .15)))
+        x = (w-logo.width)//2 if raised else max(0, w-logo.width-20)
+        y = int(h*.30-logo.height/2) if raised else 20
+        layer.alpha_composite(logo, (x, max(0,y)))
+    elif kind in ("mn", "chp"):
+        draw = ImageDraw.Draw(layer)
+        text, font_path = ("MINSK NEWS", FONT_MN) if kind == "mn" else ("ЧП Минск", FONT_CHP)
+        size = max(30, min(120, int(w*.10)))
+        font = load_font(font_path, size)
+        box = draw.textbbox((0,0), text, font=font)
+        while box[2]-box[0] > w*.96 and size > 8:
+            size -= 1
+            font = load_font(font_path, size)
+            box = draw.textbbox((0,0), text, font=font)
+        x = (w-(box[2]-box[0]))//2-box[0]
+        y = int(h*(.30 if raised else .50)-(box[3]-box[1])/2)-box[1]
+        draw.text((x,y), text, font=font, fill=(255,255,255,64))
+    return layer
+
+
+def _crop_photo_bytes(data, w, h, watermark=None):
+    with Image.open(BytesIO(data)) as source:
+        im = source.convert("RGB")
+        if w and h:
+            im = crop_to_ratio(im, w, h).resize((w,h), Image.Resampling.LANCZOS)
+        if watermark:
+            im = Image.alpha_composite(im.convert("RGBA"), _media_watermark_layer(*im.size, watermark, raised=True)).convert("RGB")
         out = BytesIO()
-        im.save(out, format="JPEG", quality=92)
+        im.save(out, format="JPEG", quality=95)
         out.seek(0)
         out.name = "cropped.jpg"
         return out
 
-def _crop_video_bytes(data, w, h):
-    """Crop and compress input to a Telegram-friendly MP4, preserving full duration."""
+
+def _crop_video_bytes(data, w, h, watermark=None, raised=True):
     with tempfile.TemporaryDirectory(prefix="crop_media_") as tmp:
-        source = os.path.join(tmp, "input.mp4")
-        target = os.path.join(tmp, "cropped.mp4")
-        with open(source, "wb") as f:
+        source, target, overlay = [os.path.join(tmp,n) for n in ("input.mp4", "cropped.mp4", "watermark.png")]
+        with open(source,"wb") as f:
             f.write(data)
-        # Lower bitrate if necessary, while preserving the full original clip.
+        if not w or not h:
+            # Decode one frame to obtain display dimensions, including rotation metadata.
+            probe = subprocess.run(["ffmpeg","-v","error","-i",source,"-frames:v","1","-threads","1","-f","image2pipe","-vcodec","png","pipe:1"], capture_output=True, check=True, timeout=30)
+            with Image.open(BytesIO(probe.stdout)) as im:
+                w,h = im.size
+            w,h = max(2,w//2*2), max(2,h//2*2)
+            vf = f"scale={w}:{h},setsar=1"
+        else:
+            vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+        if watermark:
+            _media_watermark_layer(w,h,watermark,raised).save(overlay)
         for rate in ("2200k", "1300k", "750k", "450k"):
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", source,
-                   "-t", "120", "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1",
-                   "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-b:v", rate,
-                   "-maxrate", rate, "-bufsize", "2500k", "-pix_fmt", "yuv420p",
-                   "-c:a", "aac", "-b:a", "80k", "-movflags", "+faststart", target]
+            cmd = ["ffmpeg","-hide_banner","-loglevel","error","-nostdin","-y","-i",source]
+            if watermark:
+                cmd += ["-i",overlay,"-filter_complex_threads","1","-filter_complex",f"[0:v]{vf}[base];[base][1:v]overlay=0:0:format=rgb[v]","-map","[v]"]
+            else:
+                cmd += ["-vf",vf,"-map","0:v:0"]
+            cmd += ["-map","0:a?","-t","120","-c:v","libx264","-threads","2","-preset","veryfast","-b:v",rate,"-maxrate",rate,"-bufsize","2500k","-pix_fmt","yuv420p","-c:a","aac","-b:a","80k","-movflags","+faststart",target]
             try:
-                subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=300)
+                subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=300)
             except subprocess.CalledProcessError as exc:
                 raise RuntimeError((exc.stderr or "FFmpeg error")[-500:]) from exc
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError("Превышено время обработки видео FFmpeg.") from exc
-            if os.path.getsize(target) <= 49 * 1024 * 1024:
-                with open(target, "rb") as f:
+            if os.path.getsize(target) <= 49*1024*1024:
+                with open(target,"rb") as f:
                     out = BytesIO(f.read())
                 out.name = "cropped.mp4"
                 return out
-        raise ValueError("Не удалось уменьшить видео до 50 МБ. Пришлите файл меньшего размера.")
+        raise ValueError("Не удалось уменьшить видео до 50 МБ.")
 
-def _run_crop(uid, chat_id, fmt):
+def _run_crop(uid, chat_id, fmt, watermark=None):
     st = user_state.get(uid) or {}
     w, h = CROP_FORMATS[fmt]
     photos = st.get("crop_photos", [])
@@ -4541,7 +4589,7 @@ def _run_crop(uid, chat_id, fmt):
     # Each media is sent separately to support mixed albums and Telegram size limits.
     for i, photo in enumerate(photos, 1):
         try:
-            result = _crop_photo_bytes(photo, w, h)
+            result = _crop_photo_bytes(photo, w, h, watermark)
             if not send_photo_with_retry(chat_id, result, caption=f"✂️ Фото {i} · {fmt}"):
                 raise RuntimeError("Telegram не принял фото")
             success += 1
@@ -4573,7 +4621,7 @@ def _run_crop(uid, chat_id, fmt):
                     raise ValueError("Видео длиннее 2 минут. Пришлите ролик до 2 минут.")
             finally:
                 os.unlink(probe_path)
-            result = _crop_video_bytes(data, w, h)
+            result = _crop_video_bytes(data, w, h, watermark)
             if len(result.getvalue()) > MAX_FILE_SIZE:
                 raise ValueError("Готовый MP4 превышает лимит отправки 50 МБ")
             if not send_video_with_retry(chat_id, result, caption=f"✂️ Видео {i} · {fmt}", width=w, height=h):
@@ -4607,9 +4655,30 @@ def on_crop_callback(c):
         if isinstance(info, dict) and info.get("duration", 0) > 120:
             send_message_with_retry(c.message.chat.id, "❌ Видео длиннее 2 минут. Пришлите ролик до 2 минут.")
             return
-    user_state[uid]["step"] = "crop_processing"
-    send_message_with_retry(c.message.chat.id, "⏳ Обрезаю все фото и видео, подождите...")
-    threading.Thread(target=_run_crop, args=(uid, c.message.chat.id, choice), daemon=True).start()
+    user_state[uid].update(step="crop_watermark", crop_format=choice)
+    send_message_with_retry(c.message.chat.id, "💧 Нанести водяной знак?", reply_markup=crop_watermark_kb())
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("cropwm:"))
+def on_crop_watermark(c):
+    safe_answer_callback_query(c.id)
+    uid = c.from_user.id
+    st = user_state.get(uid) or {}
+    if st.get("step") != "crop_watermark":
+        return
+    choice = c.data.split(":",1)[1]
+    if choice == "cancel":
+        st["step"] = "idle"
+        send_message_with_retry(c.message.chat.id, "Обрезка отменена.")
+        return
+    if choice == "back":
+        st["step"] = "crop_format"
+        send_message_with_retry(c.message.chat.id, "Выберите формат:", reply_markup=crop_format_kb())
+        return
+    if choice not in ("mn","chp","logo_mn","none"):
+        return
+    st["step"] = "crop_processing"
+    send_message_with_retry(c.message.chat.id, "⏳ Обрабатываю фото и видео…")
+    threading.Thread(target=_run_crop, args=(uid,c.message.chat.id,st["crop_format"],None if choice == "none" else choice),daemon=True).start()
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("repost:"))
 def on_repost_action(c):
@@ -6512,6 +6581,27 @@ def on_direct_video_callback(c):
 # =========================
 # ОБРАБОТЧИКИ СООБЩЕНИЙ
 # =========================
+def _send_plain_video_watermark(chat_id, file_id, kind):
+    try:
+        data = tg_file_bytes(file_id)
+        if len(data) > MAX_FILE_SIZE:
+            raise ValueError("Видео больше 50 МБ")
+        result = _crop_video_bytes(data, None, None, kind, raised=False)
+        if not send_video_with_retry(chat_id, result, caption="💧 Водяной знак нанесён!"):
+            raise RuntimeError("Telegram не принял видео")
+    except Exception as exc:
+        logger.exception("Video watermark failed")
+        send_message_with_retry(chat_id, f"❌ Ошибка: {exc}")
+
+@bot.message_handler(content_types=["video", "document"], func=lambda m: (user_state.get(m.from_user.id) or {}).get("step") == "waiting_watermark_photo" and (m.content_type == "video" or (getattr(m.document,"mime_type", "") or "").startswith("video/")))
+def on_waiting_watermark_video(message):
+    st = user_state[message.from_user.id]
+    media = message.video if message.content_type == "video" else message.document
+    if getattr(media,"duration",0) > 120:
+        send_message_with_retry(message.chat.id,"❌ Пришлите видео до 2 минут.")
+        return
+    _send_plain_video_watermark(message.chat.id, media.file_id, st.get("watermark_type","mn"))
+
 @bot.message_handler(content_types=["text", "photo", "video", "document", "audio", "animation", "voice", "video_note"], 
                      func=lambda message: bool(getattr(message, "forward_origin", None) or message.forward_from_chat or message.forward_from))
 def handle_forwarded_message(message):
@@ -7231,6 +7321,9 @@ def on_photo_or_document(message):
             if wm_type == "mn":
                 result = apply_watermark_mn(photo_bytes)
                 caption = "💧 Водяной знак <b>MINSK NEWS</b> нанесён!"
+            elif wm_type == "logo_mn":
+                result = apply_watermark_logo_mn(photo_bytes)
+                caption = "💧 ЛОГО MN нанесён!"
             else:
                 result = apply_watermark_chp(photo_bytes)
                 caption = "💧 Водяной знак <b>ЧП Минск</b> нанесён!"
@@ -7467,7 +7560,7 @@ def cmd_enhance(message):
 @bot.message_handler(commands=["watermark"])
 def cmd_watermark(message):
     uid = message.from_user.id
-    st = user_state.get(uid) or {}
+    st = {}
     st["step"] = "waiting_watermark_type"
     user_state[uid] = st
     send_message_with_retry(message.chat.id, "💧 <b>Водяные знаки</b>\n\nВыбери тип водяного знака:", parse_mode="HTML", reply_markup=watermark_type_kb())
