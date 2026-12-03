@@ -1,0 +1,191 @@
+{
+  "solo_insta": {
+    "название": "Instagram minsk_news",
+    "площадки": [
+      {
+        "url": "https://www.instagram.com/minsk_news",
+        "подписчиков": "493 000"
+      }
+    ],
+    "цена_пост": 825,
+    "цена_пост_stories": 895
+  },
+  "solo_tg": {
+    "название": "Telegram vestiminska",
+    "площадки": [
+      {
+        "url": "https://t.me/vestiminska",
+        "подписчиков": "49 500"
+      }
+    ],
+    "цена_пост": 550,
+    "цена_пост_stories": null
+  },
+  "mini": {
+    "название": "Пакет «МИНИ»",
+    "площадки": [
+      {
+        "url": "https://www.instagram.com/minsk_news",
+        "подписчиков": "494 000"
+      },
+      {
+        "url": "https://www.instagram.com/afishaminsk",
+        "подписчиков": "159 000"
+      },
+      {
+        "url": "https://www.instagram.com/tvoyminsk",
+        "подписчиков": "114 000"
+      }
+    ],
+    "цена_пост": 1045,
+    "цена_пост_stories": 1150
+  },
+  "standard": {
+    "название": "Пакет «СТАНДАРТ»",
+    "площадки": [
+      {
+        "url": "https://www.instagram.com/minsk_news",
+        "подписчиков": "494 000"
+      },
+      {
+        "url": "https://www.instagram.com/minskchp",
+        "подписчиков": "213 000"
+      },
+      {
+        "url": "https://www.instagram.com/afishaminsk",
+        "подписчиков": "159 000"
+      },
+      {
+        "url": "https://www.instagram.com/tvoyminsk",
+        "подписчиков": "114 000"
+      },
+      {
+        "url": "https://www.instagram.com/vestiminska",
+        "подписчиков": "106 000"
+      },
+      {
+        "url": "https://www.instagram.com/xxminsk",
+        "подписчиков": "52 000"
+      }
+    ],
+    "цена_пост": 1195,
+    "цена_пост_stories": 1350
+  },
+  "premium": {
+    "название": "Пакет «ПРЕМИУМ»",
+    "площадки": [
+      {
+        "url": "https://www.instagram.com/minsk_news",
+        "подписчиков": "500 000"
+      },
+      {
+        "url": "https://www.instagram.com/minskchp",
+        "подписчиков": "213 000"
+      },
+      {
+        "url": "https://www.instagram.com/afishaminsk",
+        "подписчиков": "159 000"
+      },
+      {
+        "url": "https://www.instagram.com/tvoyminsk",
+        "подписчиков": "114 000"
+      },
+      {
+        "url": "https://www.instagram.com/vestiminska",
+        "подписчиков": "106 000"
+      },
+      {
+        "url": "https://www.instagram.com/minskpress",
+        "подписчиков": "108 000"
+      },
+      {
+        "url": "https://www.instagram.com/xxminsk",
+        "подписчиков": "52 000"
+      },
+      {
+        "url": "https://www.instagram.com/minskgood",
+        "подписчиков": "41 000"
+      },
+      {
+        "url": "https://www.instagram.com/minskhot",
+        "подписчиков": "35 000"
+      },
+      {
+        "url": "https://www.instagram.com/minsksmile",
+        "подписчиков": "35 000"
+      },
+      {
+        "url": "https://www.instagram.com/novostiminska",
+        "подписчиков": "27 000"
+      },
+      {
+        "url": "https://t.me/vestiminska",
+        "подписчиков": "49 500"
+      },
+      {
+        "url": "https://t.me/minskchpidtp",
+        "подписчиков": "10 000"
+      },
+      {
+        "url": "https://t.me/afishaminska24",
+        "подписчиков": "2 600"
+      },
+      {
+        "url": "https://vk.com/etominsk",
+        "подписчиков": null
+      },
+      {
+        "url": "https://vk.com/belaruschp",
+        "подписчиков": null
+      },
+      {
+        "url": "https://vk.com/ominske",
+        "подписчиков": null
+      },
+      {
+        "url": "https://vk.com/minsktime",
+        "подписчиков": null
+      },
+      {
+        "url": "https://vk.com/7rabota",
+        "подписчиков": null
+      }
+    ],
+    "цена_пост": 1695,
+    "цена_пост_stories": 1695
+  },
+  "разбивка_сумм": {
+    "825": {
+      "разработка": 400,
+      "размещение": 425
+    },
+    "895": {
+      "разработка": 445,
+      "размещение": 450
+    },
+    "1045": {
+      "разработка": 500,
+      "размещение": 545
+    },
+    "1150": {
+      "разработка": 550,
+      "размещение": 600
+    },
+    "1195": {
+      "разработка": 550,
+      "размещение": 645
+    },
+    "1350": {
+      "разработка": 650,
+      "размещение": 700
+    },
+    "1695": {
+      "разработка": 845,
+      "размещение": 850
+    },
+    "550": {
+      "разработка": 250,
+      "размещение": 300
+    }
+  }
+}

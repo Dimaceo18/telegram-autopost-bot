@@ -1,0 +1,120 @@
+import os, json, sqlite3, re, io
+from pathlib import Path
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+BASE=Path(__file__).resolve().parent
+BTN='📑 Документы'
+BACK='↩️ Главное меню'
+NEW='➕ Новый контрагент'
+CANCEL='❌ Отмена'
+MONTHS='января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
+def date_ru(d): return f'{d.day} {MONTHS[d.month-1]} {d.year}'
+def tariffs(): return json.loads((BASE/'tariffs.json').read_text(encoding='utf-8'))
+def db():
+ p=Path(os.getenv('DOCS_DB_PATH',str(BASE/'data'/'documents.sqlite3'))); p.parent.mkdir(parents=True,exist_ok=True)
+ c=sqlite3.connect(p); c.execute('CREATE TABLE IF NOT EXISTS clients (name TEXT PRIMARY KEY, data TEXT NOT NULL)'); c.execute('CREATE TABLE IF NOT EXISTS orders (number TEXT PRIMARY KEY, data TEXT NOT NULL)'); return c
+def replace(p, old, new):
+ nodes=p.xpath('.//w:t'); full=''.join(n.text or '' for n in nodes); start=full.find(old)
+ if start<0:return
+ end=start+len(old); pos=0; inserted=False
+ for n in nodes:
+  t=n.text or ''; nxt=pos+len(t)
+  if pos<end and nxt>start:
+   n.text=t[:max(0,start-pos)]+(new if not inserted else '')+t[max(0,end-pos):]; inserted=True
+  pos=nxt
+
+def generate(c,o):
+ from docx import Document
+ from openpyxl import load_workbook
+ from num2words import num2words
+ t=tariffs(); tariff=t[o['tariff']]; price=tariff[o['mode']]; split=t['разбивка_сумм'][str(price)]; a,b=split['разработка'],split['размещение']; assert a+b==price
+ d=datetime.strptime(o['date'],'%d.%m.%Y'); act=datetime.strptime(o['act'],'%d.%m.%Y'); n=o['number']; sn=o['invoice']; an=o['actnum']; words=num2words(price,lang='ru')+' белорусских рублей'; urls='\n'.join(p['url']+(' + Stories' if o['mode']=='цена_пост_stories' and 'instagram' in p['url'] else '') for p in tariff['площадки']); req=f"УНП: {c['unp']}\nР/С: {c['iban']} в {c['bank']}, БИК: {c['bic']}"; intro=f"{c['full']} в лице {c['sign_clause']}"; files=[]
+ doc=Document(BASE/'templates/dogovor.docx')
+ pairs={'№410':'№'+n,'«30» октября 2026 г.':f'«{d.day}» {MONTHS[d.month-1]} {d.year} г.','Общество с ограниченной ответственностью «Школа Вокала Фа Соль» в лице заместителя директора Запрегаева К.В., действующей на основании доверенности №109 от 16.09.2026г':intro,'31.12.2026':f'31.12.{d.year}','ООО “ШКОЛА ВОКАЛА ФА СОЛЬ”':c['name'],' Адрес: БЕЛАРУСЬ, Г. МИНСК, ул. Кульман 9, ':'Адрес: '+c['address'],'УНП: 193607762 ': 'УНП: '+c['unp'],'Р/С: BY47ALFA30122B37600010270000 в BYN в ЗАО «Альфа-Банк», БИК: ALFABY2X”':req.split('\n')[1],'Запрегаев К.В.':c['sign']}
+ for p in doc.element.xpath('.//w:p'):
+  for old,new in pairs.items():replace(p,old,new)
+ def save(obj,name):
+  f=io.BytesIO(); obj.save(f); f.seek(0); f.name=name; files.append(f)
+ save(doc,f'Договор {n}.docx')
+ for kind in ('schet','akt'):
+  wb=load_workbook(BASE/f'templates/{kind}.xlsx'); w=wb.active
+  if kind=='schet':
+   vals={'F3':f'Счет-фактура №{sn} согласно договору №{n}','F5':date_ru(d)+' года','D12':c['name'],'D14':c['address'],'C15':req,'C19':'Разработка макета рекламного объявления (текста и фото)','F19':a,'G19':a,'C20':'Размещение рекламных объявлений: '+tariff['название'],'C21':urls,'E21':1,'F21':b,'G21':b,'E33':2,'F33':price,'C34':'К оплате (без НДС): '+words,'C42':c['role']+' '+c['sign']}; name=f'Счёт {sn} - {n}.xlsx'; w.row_dimensions[21].height=min(400,max(w.row_dimensions[21].height or 15,15*len(urls.splitlines())))
+  else:
+   vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно счёту-фактуре №{sn} к договору №{n}','H5':date_ru(act)+' г.','A7':'Общество с ограниченной ответственностью «Храмцов Медиа» в лице директора Храмцова Павла Александровича, именуемое в дальнейшем «Исполнитель», и '+intro+', именуемое в дальнейшем «Заказчик», составили настоящий Акт о том, что Исполнителем были выполнены Заказчику следующие работы (оказаны услуги):','A10':'Создание рекламного материала (текст и изображение)','C10':a,'F10':a,'I10':a,'A11':'Размещение рекламных материалов: '+tariff['название']+'\n'+urls,'C11':b,'F11':b,'I11':b,'I18':b,'F19':price,'I19':price,'C21':words,'F32':c['name'],'F33':c['address'],'F34':req,'F38':c['role'],'H38':c['sign']}; name=f'Акт {an} - {n}.xlsx'; w.row_dimensions[11].height=min(400,max(w.row_dimensions[11].height or 15,15*(len(urls.splitlines())+1)))
+  for k,v in vals.items():w[k]=v
+  save(wb,name)
+ return files
+
+def install(bot, main_menu, clear_state):
+ from telebot.types import ReplyKeyboardMarkup, KeyboardButton
+ states={}
+ def allowed(m):return m.chat.type=='private' and str(m.from_user.id) in re.split(r'[,;\s]+',os.getenv('DOCS_ADMIN_IDS',''))
+ def say(m,t,buttons=()):
+  kb=ReplyKeyboardMarkup(resize_keyboard=True); [kb.row(KeyboardButton(x)) for x in buttons]; kb.row(KeyboardButton(BACK)); bot.send_message(m.chat.id,t,reply_markup=kb)
+ def choose(m,s):
+  with db() as con: names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
+  s['step']='client'; say(m,'Выберите контрагента:',[NEW]+names)
+ def pick_tariff(m,s):
+  s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
+ def match(m):return m.text in (BTN,'/documents') or (m.from_user.id in states and allowed(m) and not getattr(m,'forward_origin',None) and not getattr(m,'forward_from_chat',None))
+ @bot.message_handler(content_types=['text'],func=match)
+ def handle(m):
+  uid=m.from_user.id; text=m.text.strip()
+  if not allowed(m):bot.send_message(m.chat.id,'Доступ к документам закрыт.');return
+  if text in (BACK,CANCEL,'/cancel','/start','/help','/stop'):
+   states.pop(uid,None); clear_state(uid); bot.send_message(m.chat.id,'Главное меню',reply_markup=main_menu());return
+  if text in (BTN,'/documents'):
+   clear_state(uid); states[uid]={}; choose(m,states[uid]);return
+  s=states[uid]; step=s['step']
+  try:
+   if step=='client':
+    if text==NEW:
+     s['step']='new'; say(m,'Введите 10 строк:\nКраткое название\nПолное название\nЮридический адрес\nУНП\nIBAN\nБанк\nБИК\nДолжность (именительный падеж)\nФамилия И.О.\nФраза после «в лице» (например: директора Иванова И.И., действующего на основании Устава)');return
+    with db() as con:r=con.execute('SELECT data FROM clients WHERE name=?',(text,)).fetchone()
+    if not r:raise ValueError('Выберите клиента из списка')
+    s['client']=json.loads(r[0]);pick_tariff(m,s)
+   elif step=='new':
+    keys='name full address unp iban bank bic role sign sign_clause'.split(); parts=[x.strip() for x in text.splitlines() if x.strip()]
+    if len(parts)!=10:raise ValueError('Нужно ровно 10 строк')
+    c=dict(zip(keys,parts));c['iban']=c['iban'].replace(' ','').upper();c['bic']=c['bic'].upper()
+    if not re.fullmatch(r'\d{9}',c['unp']) or not re.fullmatch(r'BY[A-Z0-9]{26}',c['iban']) or not re.fullmatch(r'[A-Z0-9]{8}',c['bic']):raise ValueError('Проверьте УНП, IBAN и БИК')
+    s['client']=c;s['step']='save';say(m,'Проверьте реквизиты:\n'+'\n'.join(c.values()),['Сохранить', 'Исправить'])
+   elif step=='save':
+    if text=='Исправить':s['step']='new';say(m,'Введите заново все 10 строк');return
+    if text!='Сохранить':raise ValueError('Подтвердите сохранение')
+    c=s['client'];
+    with db() as con:con.execute('INSERT OR REPLACE INTO clients VALUES (?,?)',(c['name'],json.dumps(c,ensure_ascii=False)))
+    pick_tariff(m,s)
+   elif step=='tariff':
+    t=tariffs(); code=next((k for k,v in t.items() if k!='разбивка_сумм' and v['название']==text),None)
+    if not code:raise ValueError('Выберите тариф')
+    s['tariff']=code;s['step']='mode';say(m,'Формат размещения:',[f'Пост — {t[code]["цена_пост"]} BYN']+([f'Пост + Stories — {t[code]["цена_пост_stories"]} BYN'] if t[code]['цена_пост_stories'] else []))
+   elif step=='mode':
+    t=tariffs()[s['tariff']]; opts={f'Пост — {t["цена_пост"]} BYN':'цена_пост'}
+    if t['цена_пост_stories']:opts[f'Пост + Stories — {t["цена_пост_stories"]} BYN']='цена_пост_stories'
+    if text not in opts:raise ValueError('Выберите формат')
+    s['mode']=opts[text];s['step']='number';say(m,'Введите номер договора')
+   elif step in ('number','invoice','actnum'):
+    if not re.fullmatch(r'\d{1,12}',text):raise ValueError('Введите номер цифрами')
+    s[step]=text
+    if step=='number':s['step']='date';say(m,'Дата договора (ДД.ММ.ГГГГ):',['Сегодня'])
+    elif step=='invoice':s['step']='actnum';say(m,'Номер акта:',['01'])
+    else:
+     s['step']='confirm';t=tariffs()[s['tariff']];say(m,f"{s['client']['name']}\n{t['название']} — {t[s['mode']]} BYN\nДоговор №{s['number']} от {s['date']}\nСчёт №{s['invoice']} от {s['date']}\nАкт №{s['actnum']} от {s['act']}",['Создать документы'])
+   elif step in ('date','act'):
+    if text=='Сегодня' and step=='date':d=datetime.now(ZoneInfo('Europe/Minsk'))
+    elif text=='Следующий день' and step=='act':d=datetime.strptime(s['date'],'%d.%m.%Y')+timedelta(days=1)
+    else:d=datetime.strptime(text,'%d.%m.%Y')
+    if step=='act' and d<datetime.strptime(s['date'],'%d.%m.%Y'):raise ValueError('Дата акта раньше договора')
+    s[step]=d.strftime('%d.%m.%Y')
+    if step=='date':s['step']='act';say(m,'Дата акта:',['Следующий день'])
+    else:s['step']='invoice';say(m,'Номер счёта:',['01'])
+   elif step=='confirm':
+    if text!='Создать документы':raise ValueError('Подтвердите создание')
+    files=generate(s['client'],s)
+    with db() as con:con.execute('INSERT INTO orders VALUES (?,?)',(s['number'],json.dumps(s,ensure_ascii=False)))
+    states.pop(uid,None);clear_state(uid)
+    for f in files:bot.send_document(m.chat.id,f)
+    bot.send_message(m.chat.id,'Документы готовы.',reply_markup=main_menu())
+  except Exception as e:bot.send_message(m.chat.id,'Не удалось выполнить действие: '+str(e))
