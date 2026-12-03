@@ -217,6 +217,7 @@ def main_menu_kb():
     kb.row(KeyboardButton(BTN_PRICES), KeyboardButton(BTN_MAKE_VIDEO))
     kb.row(KeyboardButton(BTN_SLIDESHOW))
     kb.row(KeyboardButton(BTN_SLIDESHOW_TTS))
+    kb.row(KeyboardButton("📑 Документы"))
     return kb
 
 def repost_action_kb():
@@ -6602,6 +6603,9 @@ def _send_plain_video_watermark(chat_id, file_id, kind):
     except Exception as exc:
         logger.exception("Video watermark failed")
         send_message_with_retry(chat_id, f"❌ Ошибка: {exc}")
+
+from documents import install as install_documents
+install_documents(bot, main_menu_kb, clear_state)
 
 @bot.message_handler(content_types=["video", "document"], func=lambda m: (user_state.get(m.from_user.id) or {}).get("step") == "waiting_watermark_photo" and not (getattr(m, "forward_origin", None) or m.forward_from_chat or m.forward_from or getattr(m, "media_group_id", None) or m.caption) and (m.content_type == "video" or (getattr(m.document,"mime_type", "") or "").startswith("video/")))
 def on_waiting_watermark_video(message):
