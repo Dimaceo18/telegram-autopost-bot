@@ -7,3 +7,6 @@ flask
 moviepy==1.0.3
 numpy==1.26.0
 ffmpeg-python==0.2.0
+python-docx==1.1.2
+openpyxl==3.1.5
+num2words==0.5.13
