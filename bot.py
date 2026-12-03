@@ -1479,22 +1479,56 @@ def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
     text_zone_bottom = int(band_h * 0.12)
     text_zone_h = max(1, band_h - text_zone_top - text_zone_bottom)
     
-    font, lines, heights, spacing, total_h = fit_text_block(
-        draw=draw, text=text, font_path=FONT_AM, safe_w=safe_w,
-        max_block_h=text_zone_h, max_lines=3, start_size=int(img.height * 0.060),
-        min_size=20, line_spacing_ratio=0.16
-    )
-    
-    line_height = font.size
-    total_text_height = len(lines) * line_height + (len(lines) - 1) * 2
-    
-    y = text_zone_top + max(0, (text_zone_h - total_text_height) // 2)
-    for ln in lines:
-        lw = text_width(draw, ln, font)
-        x = (img.width - lw) // 2
-        draw.text((x, y), ln, font=font, fill="white")
-        y += line_height + 2
-    
+    # AM only: three words per line, four when all are short.
+    # Balance the lines without dropping any words, even for unusually long titles.
+    words = text.split() or [" "]
+    from functools import lru_cache
+
+    @lru_cache(maxsize=None)
+    def partition(pos, remaining):
+        if remaining == 0:
+            return (0, []) if pos == len(words) else None
+        if not remaining <= len(words)-pos <= remaining*4:
+            return None
+        best = None
+        for n in range(1, min(4, len(words) - pos) + 1):
+            group = words[pos:pos+n]
+            if n == 4 and not all(len(w.strip(".,:;!?«»")) <= 5 for w in group):
+                continue
+            tail = partition(pos+n, remaining-1)
+            if tail is None:
+                continue
+            line = " ".join(group)
+            cost = (len(line) - 16) ** 2 + (3-n)**2 * 8 + tail[0]
+            if best is None or cost < best[0]:
+                best = (cost, [line] + tail[1])
+        return best
+
+    preferred = min(5, max(1, (len(words)+2)//3))
+    # Prefer 3–5 lines for long titles; allow extra lines only when needed
+    # to preserve the entire title and the word limit.
+    candidates = [preferred] + list(range(preferred-1, 0, -1)) + list(range(preferred+1, len(words)+1))
+    for count in candidates:
+        layout = partition(0, count)
+        if layout is not None:
+            lines = layout[1]
+            break
+
+    for size in range(int(img.height * 0.060), 0, -1):
+        font = load_font(FONT_AM, size)
+        boxes = [draw.textbbox((0, 0), ln, font=font) for ln in lines]
+        heights = [bb[3]-bb[1] for bb in boxes]
+        spacing = max(1, int(size * 0.16))
+        total_h = sum(heights) + spacing * (len(lines)-1)
+        if total_h <= text_zone_h and all(bb[2]-bb[0] <= safe_w for bb in boxes):
+            break
+
+    y = text_zone_top + max(0, (text_zone_h-total_h)//2)
+    for ln, bb, lh in zip(lines, boxes, heights):
+        x = (img.width - (bb[2]-bb[0])) // 2 - bb[0]
+        draw.text((x, y-bb[1]), ln, font=font, fill="white")
+        y += lh + spacing
+
     out = BytesIO()
     img.save(out, format="JPEG", quality=95, subsampling=0, optimize=True)
     out.seek(0)
