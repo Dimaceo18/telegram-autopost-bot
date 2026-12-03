@@ -422,6 +422,25 @@ def album_video_mode_kb():
 # =========================
 # HELPER FUNCTIONS
 # =========================
+def safe_delete_message(chat_id, message_id, *args, **kwargs):
+    """Best-effort UI cleanup must not interrupt rendering or polling."""
+    kwargs.setdefault("timeout", 5)
+    try:
+        return bot.delete_message(chat_id, message_id, *args, **kwargs)
+    except (requests.exceptions.RequestException, telebot.apihelper.ApiException) as exc:
+        logger.warning("Message cleanup skipped: %s", exc)
+        return False
+
+
+def safe_answer_callback_query(callback_query_id, text=None, *args, **kwargs):
+    """Expired callbacks and temporary network errors are non-fatal."""
+    try:
+        return bot.answer_callback_query(callback_query_id, text, *args, **kwargs)
+    except (requests.exceptions.RequestException, telebot.apihelper.ApiException) as exc:
+        logger.warning("Callback acknowledgement skipped: %s", exc)
+        return False
+
+
 def send_message_with_retry(chat_id, text, parse_mode=None, reply_markup=None, max_retries=3):
     for attempt in range(max_retries):
         try:
@@ -2966,8 +2985,8 @@ def on_album_video_callback(c):
     
     if action == "cancel":
         clear_state(uid)
-        bot.answer_callback_query(c.id, "❌ Отменено")
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_answer_callback_query(c.id, "❌ Отменено")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         send_message_with_retry(c.message.chat.id, "❌ Отменено", reply_markup=main_menu_kb())
         return
     
@@ -2975,13 +2994,13 @@ def on_album_video_callback(c):
         if not st.get("title"):
             st["title"] = extract_title_from_text(st.get("original_caption", "")) or "Без заголовка"
         st["no_text"] = False
-        bot.answer_callback_query(c.id, f"✅ Заголовок: {st['title'][:30]}...")
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_answer_callback_query(c.id, f"✅ Заголовок: {st['title'][:30]}...")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         show_album_video_audio_choice(c.message.chat.id, uid)
     
     elif action == "title_custom":
-        bot.answer_callback_query(c.id, "✏️ Введите заголовок")
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_answer_callback_query(c.id, "✏️ Введите заголовок")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         st["step"] = "album_video_waiting_title"
         user_state[uid] = st
         send_message_with_retry(c.message.chat.id, "✏️ Отправьте текст для заголовка:")
@@ -2989,8 +3008,8 @@ def on_album_video_callback(c):
     elif action == "title_no_text":
         st["title"] = ""
         st["no_text"] = True
-        bot.answer_callback_query(c.id, "⏭️ Без текста")
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_answer_callback_query(c.id, "⏭️ Без текста")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         show_album_video_audio_choice(c.message.chat.id, uid)
 
 
@@ -3032,21 +3051,21 @@ def on_album_video_audio(c):
         st["audio_bytes"] = None
         st["audio_selected"] = "оригинальный звук"
         st["keep_original_audio"] = True
-        bot.answer_callback_query(c.id, "🎵 Оригинальный звук")
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_answer_callback_query(c.id, "🎵 Оригинальный звук")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         show_album_video_format_choice(c.message.chat.id, uid)
     
     elif action == "silent":
         st["audio_bytes"] = None
         st["audio_selected"] = "без звука"
         st["keep_original_audio"] = False
-        bot.answer_callback_query(c.id, "🔇 Без звука")
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_answer_callback_query(c.id, "🔇 Без звука")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         show_album_video_format_choice(c.message.chat.id, uid)
     
     elif action in ["важная", "обычная"]:
         audio_name = "Важное" if action == "важная" else "Обычное"
-        bot.answer_callback_query(c.id, f"⏳ Скачиваю {audio_name}...")
+        safe_answer_callback_query(c.id, f"⏳ Скачиваю {audio_name}...")
         bot.edit_message_text(f"⏳ Скачиваю аудио '{audio_name}'...", c.message.chat.id, c.message.message_id)
         
         audio_bytes = download_audio_from_github(action)
@@ -3085,14 +3104,14 @@ def on_album_video_format(c):
     
     if action == "4x5":
         st["format"] = "4x5"
-        bot.answer_callback_query(c.id, "📱 Формат 4:5")
+        safe_answer_callback_query(c.id, "📱 Формат 4:5")
     elif action == "9x16":
         st["format"] = "9x16"
-        bot.answer_callback_query(c.id, "📱 Формат 9:16")
+        safe_answer_callback_query(c.id, "📱 Формат 9:16")
     else:
         return
     
-    bot.delete_message(c.message.chat.id, c.message.message_id)
+    safe_delete_message(c.message.chat.id, c.message.message_id)
     show_album_video_mode_choice(c.message.chat.id, uid)
 
 
@@ -3134,8 +3153,8 @@ def on_album_video_mode(c):
     else:
         return
     
-    bot.answer_callback_query(c.id, f"✅ Режим: {mode_text}")
-    bot.delete_message(c.message.chat.id, c.message.message_id)
+    safe_answer_callback_query(c.id, f"✅ Режим: {mode_text}")
+    safe_delete_message(c.message.chat.id, c.message.message_id)
     
     create_video_from_album(uid, c.message.chat.id, only_first_seconds)
 
@@ -3345,8 +3364,8 @@ def on_prices_callback(c):
     elif action == "schedule":
         send_message_with_retry(c.message.chat.id, get_schedule_text(), parse_mode="HTML", reply_markup=prices_menu_kb())
     elif action == "close":
-        bot.delete_message(c.message.chat.id, c.message.message_id)
-    bot.answer_callback_query(c.id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
+    safe_answer_callback_query(c.id)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("watermark:"))
@@ -3359,18 +3378,18 @@ def on_watermark_type(c):
         st.pop("step", None)
         user_state[uid] = st
         send_message_with_retry(c.message.chat.id, "❌ Отменено")
-        bot.answer_callback_query(c.id)
+        safe_answer_callback_query(c.id)
         return
     
     if wm_type == "back":
         st.pop("step", None)
         user_state[uid] = st
         send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
-        bot.answer_callback_query(c.id, "◀️ Возврат")
+        safe_answer_callback_query(c.id, "◀️ Возврат")
         return
     
     if has_design_video(st):
-        bot.answer_callback_query(c.id, "Наношу водяной знак")
+        safe_answer_callback_query(c.id, "Наношу водяной знак")
         if not st.get("designed_video_id"):
             st["template"] = "watermark"
         user_state[uid] = st
@@ -3382,7 +3401,7 @@ def on_watermark_type(c):
         st["step"] = "waiting_watermark_photo"
         user_state[uid] = st
         send_message_with_retry(c.message.chat.id, f"✅ Выбран водяной знак. Отправь фото:", parse_mode="HTML")
-        bot.answer_callback_query(c.id)
+        safe_answer_callback_query(c.id)
         return
     
     if st.get("saved_photo_bytes") and not st.get("photo_bytes"):
@@ -3390,7 +3409,7 @@ def on_watermark_type(c):
     
     if wm_type == "logo_mn":
         if not os.path.exists("logomn.png"):
-            bot.answer_callback_query(c.id, "❌ Логотип не найден на сервере!")
+            safe_answer_callback_query(c.id, "❌ Логотип не найден на сервере!")
             send_message_with_retry(
                 c.message.chat.id,
                 "❌ Файл логотипа `logomn.png` не найден на сервере.\n"
@@ -3399,7 +3418,7 @@ def on_watermark_type(c):
             )
             return
     
-    bot.answer_callback_query(c.id, f"✅ Наношу водяной знак {wm_type.upper()}...")
+    safe_answer_callback_query(c.id, f"✅ Наношу водяной знак {wm_type.upper()}...")
     
     try:
         if wm_type == "mn":
@@ -3412,7 +3431,7 @@ def on_watermark_type(c):
             result = apply_watermark_logo_mn(st["photo_bytes"])
             watermark_name = "ЛОГО MN"
         else:
-            bot.answer_callback_query(c.id, "❌ Неизвестный тип водяного знака")
+            safe_answer_callback_query(c.id, "❌ Неизвестный тип водяного знака")
             return
         
         watermarked_photo = result.getvalue()
@@ -3432,7 +3451,7 @@ def on_watermark_type(c):
             st["step"] = "waiting_action"
             user_state[uid] = st
             caption_html = build_caption_html(st["title"], st["body_raw"])
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
             send_photo_with_retry(c.message.chat.id, BytesIO(st["card_bytes"]),
                 caption=f"💧 <b>Водяной знак «{watermark_name}» нанесён!</b>\n\n{caption_html}",
                 parse_mode="HTML", reply_markup=preview_kb())
@@ -3443,7 +3462,7 @@ def on_watermark_type(c):
             st["saved_photo_bytes"] = watermarked_photo
             st["step"] = "waiting_watermark_photo"
             user_state[uid] = st
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
             send_photo_with_retry(c.message.chat.id, BytesIO(watermarked_photo),
                 caption=f"💧 <b>Водяной знак «{watermark_name}» нанесён!</b>", parse_mode="HTML")
             send_message_with_retry(c.message.chat.id, "✅ Водяной знак нанесён!", reply_markup=main_menu_kb())
@@ -3451,7 +3470,7 @@ def on_watermark_type(c):
             
     except FileNotFoundError as e:
         logger.error(f"File not found: {e}")
-        bot.answer_callback_query(c.id, "❌ Логотип не найден!")
+        safe_answer_callback_query(c.id, "❌ Логотип не найден!")
         send_message_with_retry(
             c.message.chat.id,
             f"❌ {e}\n\nПожалуйста, загрузите файл `logomn.png` в корневую папку бота.",
@@ -3459,7 +3478,7 @@ def on_watermark_type(c):
         )
     except Exception as e:
         logger.error(f"Error applying watermark: {e}")
-        bot.answer_callback_query(c.id, "❌ Ошибка при нанесении водяного знака")
+        safe_answer_callback_query(c.id, "❌ Ошибка при нанесении водяного знака")
         send_message_with_retry(c.message.chat.id, f"❌ Ошибка: {e}")
 
 
@@ -4274,7 +4293,7 @@ def _start_slideshow(chat_id, uid, video_tts_direct=False):
 def on_slideshow_callback(c):
     uid = c.from_user.id
     choice = c.data.split(":", 1)[1]
-    bot.answer_callback_query(c.id)
+    safe_answer_callback_query(c.id)
     chat_id = c.message.chat.id
     if choice == "cancel":
         clear_state(uid)
@@ -4571,7 +4590,7 @@ def _run_crop(uid, chat_id, fmt):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("crop:"))
 def on_crop_callback(c):
-    bot.answer_callback_query(c.id)
+    safe_answer_callback_query(c.id)
     uid = c.from_user.id
     choice = c.data.split(":", 1)[1]
     if choice == "cancel":
@@ -4599,12 +4618,12 @@ def on_repost_action(c):
     st = user_state.get(uid) or {}
     
     if action == "crop":
-        bot.answer_callback_query(c.id)
+        safe_answer_callback_query(c.id)
         _start_crop(c.message.chat.id, uid)
         return
 
     if action == "slideshow":
-        bot.answer_callback_query(c.id)
+        safe_answer_callback_query(c.id)
         _start_slideshow(c.message.chat.id, uid)
         return
 
@@ -4613,7 +4632,7 @@ def on_repost_action(c):
             photos = st.get("album_photos") or st.get("media_group", {}).get("photos")
             if photos:
                 st["album_photos"] = photos
-                bot.answer_callback_query(c.id, f"🎬 Создаю видео из {len(photos)} фото...")
+                safe_answer_callback_query(c.id, f"🎬 Создаю видео из {len(photos)} фото...")
                 album_id = f"direct_{uid}_{int(time.time())}"
                 user_album_cache[album_id] = {
                     "photos": photos,
@@ -4624,16 +4643,16 @@ def on_repost_action(c):
                 }
                 process_album_to_video(uid, album_id, c.message.chat.id)
             else:
-                bot.answer_callback_query(c.id, "❌ Нет фото для видео")
+                safe_answer_callback_query(c.id, "❌ Нет фото для видео")
         else:
-            bot.answer_callback_query(c.id, "❌ Нет фото для видео")
+            safe_answer_callback_query(c.id, "❌ Нет фото для видео")
         return
     
     if action == "design":
         if st.get("title"):
             st["step"] = "waiting_template"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, f"📝 Использую заголовок: {st['title'][:50]}...")
+            safe_answer_callback_query(c.id, f"📝 Использую заголовок: {st['title'][:50]}...")
             send_message_with_retry(c.message.chat.id, 
                 f"📝 <b>Заголовок уже сохранён:</b>\n«{html.escape(st['title'])}»\n\nВыбери шаблон оформления:",
                 parse_mode="HTML", 
@@ -4641,11 +4660,11 @@ def on_repost_action(c):
         else:
             st["step"] = "waiting_title"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "✏️ Введите заголовок")
+            safe_answer_callback_query(c.id, "✏️ Введите заголовок")
             send_message_with_retry(c.message.chat.id, "✏️ Отправь <b>ЗАГОЛОВОК</b> для поста:", parse_mode="HTML")
     
     elif action == "ai":
-        bot.answer_callback_query(c.id, "🤖 Обрабатываю текст через ИИ...")
+        safe_answer_callback_query(c.id, "🤖 Обрабатываю текст через ИИ...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Обрабатываю текст в DeepSeek AI... (до 30 секунд)")
         
         loop = asyncio.new_event_loop()
@@ -4665,7 +4684,7 @@ def on_repost_action(c):
             st["step"] = "waiting_after_ai"
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             send_message_with_retry(c.message.chat.id, formatted_text, parse_mode="HTML", reply_markup=after_ai_kb())
         except Exception as e:
             logger.error(f"AI processing error: {e}")
@@ -4674,12 +4693,12 @@ def on_repost_action(c):
             loop.close()
     
     elif action == "edit":
-        bot.answer_callback_query(c.id, "✏️ Отправьте новый текст")
+        safe_answer_callback_query(c.id, "✏️ Отправьте новый текст")
         st["step"] = "waiting_edit_repost_text"
         user_state[uid] = st
         
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         
@@ -4694,10 +4713,10 @@ def on_repost_action(c):
     
     elif action == "tg":
         if not st.get("original_text"):
-            bot.answer_callback_query(c.id, "❌ Нет текста для обработки")
+            safe_answer_callback_query(c.id, "❌ Нет текста для обработки")
             return
         
-        bot.answer_callback_query(c.id, "📱 Сокращаю текст для Telegram...")
+        safe_answer_callback_query(c.id, "📱 Сокращаю текст для Telegram...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Сокращаю текст до 500 символов...")
         
         loop = asyncio.new_event_loop()
@@ -4720,7 +4739,7 @@ def on_repost_action(c):
             
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             
             media_info = ""
             if st.get("photo_bytes"):
@@ -4740,7 +4759,7 @@ def on_repost_action(c):
             )
             
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             
@@ -4752,10 +4771,10 @@ def on_repost_action(c):
     
     elif action == "threads":
         if not st.get("original_text"):
-            bot.answer_callback_query(c.id, "❌ Нет текста для обработки")
+            safe_answer_callback_query(c.id, "❌ Нет текста для обработки")
             return
         
-        bot.answer_callback_query(c.id, "📱 Сокращаю текст для Тредс...")
+        safe_answer_callback_query(c.id, "📱 Сокращаю текст для Тредс...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Сокращаю текст до 400 символов...")
         
         loop = asyncio.new_event_loop()
@@ -4778,7 +4797,7 @@ def on_repost_action(c):
             
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             
             media_info = ""
             if st.get("photo_bytes"):
@@ -4798,7 +4817,7 @@ def on_repost_action(c):
             )
             
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             
@@ -4814,12 +4833,12 @@ def on_repost_action(c):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_watermark_type"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+            safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
             send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
         else:
             st["step"] = "waiting_watermark_type"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+            safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
             send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
 
 
@@ -4835,7 +4854,7 @@ def on_ai_action(c):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_template"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, f"📝 Использую заголовок: {st['title'][:50]}...")
+            safe_answer_callback_query(c.id, f"📝 Использую заголовок: {st['title'][:50]}...")
             send_message_with_retry(c.message.chat.id, 
                 f"📝 <b>Заголовок уже сохранён:</b>\n«{html.escape(st['title'])}»\n\nВыбери шаблон оформления:",
                 parse_mode="HTML", 
@@ -4845,16 +4864,16 @@ def on_ai_action(c):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_title"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "✏️ Введите заголовок")
+            safe_answer_callback_query(c.id, "✏️ Введите заголовок")
             send_message_with_retry(c.message.chat.id, "✏️ Отправь <b>ЗАГОЛОВОК</b> для поста:", parse_mode="HTML")
     
     elif action == "edit":
-        bot.answer_callback_query(c.id, "✏️ Отправьте новый текст")
+        safe_answer_callback_query(c.id, "✏️ Отправьте новый текст")
         st["step"] = "waiting_edit_ai_text"
         user_state[uid] = st
         
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         
@@ -4873,25 +4892,25 @@ def on_ai_action(c):
                 st["photo_bytes"] = st["saved_photo_bytes"]
             st["step"] = "waiting_watermark_type"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+            safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
             send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
         else:
             st["step"] = "waiting_watermark_type"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+            safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
             send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
     
     elif action == "select_channel":
         if not CHANNEL_MN and not CHANNEL_CHP and not CHANNEL_AFISHA and not CHANNEL_TEST:
-            bot.answer_callback_query(c.id, "❌ Каналы не настроены")
+            safe_answer_callback_query(c.id, "❌ Каналы не настроены")
             send_message_with_retry(c.message.chat.id, "❌ Ни один канал для публикации не настроен.", reply_markup=after_ai_kb())
             return
         
-        bot.answer_callback_query(c.id, "📢 Выбери канал для публикации")
+        safe_answer_callback_query(c.id, "📢 Выбери канал для публикации")
         send_message_with_retry(c.message.chat.id, "📢 <b>Выбери канал для публикации текста:</b>", parse_mode="HTML", reply_markup=channel_selection_kb())
     
     elif action == "redo":
-        bot.answer_callback_query(c.id, "🔄 Переделываю текст...")
+        safe_answer_callback_query(c.id, "🔄 Переделываю текст...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Переобрабатываю текст в DeepSeek AI...")
         
         loop = asyncio.new_event_loop()
@@ -4911,7 +4930,7 @@ def on_ai_action(c):
             st["step"] = "waiting_after_ai"
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             bot.edit_message_text(formatted_text, c.message.chat.id, c.message.message_id, parse_mode="HTML", reply_markup=after_ai_kb())
         except Exception as e:
             logger.error(f"AI redo error: {e}")
@@ -4920,13 +4939,13 @@ def on_ai_action(c):
             loop.close()
     
     elif action == "back":
-        bot.answer_callback_query(c.id, "◀️ Возврат назад")
+        safe_answer_callback_query(c.id, "◀️ Возврат назад")
         clear_state(uid)
         send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
     
     else:
         clear_state(uid)
-        bot.answer_callback_query(c.id, "Отменено")
+        safe_answer_callback_query(c.id, "Отменено")
         send_message_with_retry(c.message.chat.id, "❌ Отменено", reply_markup=main_menu_kb())
 
 
@@ -4941,7 +4960,7 @@ def on_tg_action(c):
     st = user_state.get(uid) or {}
     
     if action == "design":
-        bot.answer_callback_query(c.id, "📝 Переход к оформлению поста")
+        safe_answer_callback_query(c.id, "📝 Переход к оформлению поста")
         
         tg_text = st.get("tg_post_text", "")
         if tg_text:
@@ -4961,7 +4980,7 @@ def on_tg_action(c):
             st["step"] = "waiting_template"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -4974,7 +4993,7 @@ def on_tg_action(c):
             st["step"] = "waiting_photo"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -4985,12 +5004,12 @@ def on_tg_action(c):
         return
     
     if action == "edit":
-        bot.answer_callback_query(c.id, "✏️ Отправьте новый текст для Telegram")
+        safe_answer_callback_query(c.id, "✏️ Отправьте новый текст для Telegram")
         st["step"] = "waiting_edit_tg_text"
         user_state[uid] = st
         
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         
@@ -5003,7 +5022,7 @@ def on_tg_action(c):
         )
     
     elif action == "redo":
-        bot.answer_callback_query(c.id, "🔄 Переделываю пост для Telegram...")
+        safe_answer_callback_query(c.id, "🔄 Переделываю пост для Telegram...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Переделываю пост... (до 30 секунд)")
         
         loop = asyncio.new_event_loop()
@@ -5024,13 +5043,13 @@ def on_tg_action(c):
             st["tg_post_text"] = result
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             
             if st.get("photo_bytes"):
                 st["saved_photo_bytes"] = st["photo_bytes"]
             
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             
@@ -5058,7 +5077,7 @@ def on_tg_action(c):
             loop.close()
     
     elif action == "select_channel":
-        bot.answer_callback_query(c.id, "📢 Выбери канал")
+        safe_answer_callback_query(c.id, "📢 Выбери канал")
         if st.get("tg_post_text"):
             st["original_text"] = st["tg_post_text"]
             st["original_text_for_ai"] = st["tg_post_text"]
@@ -5071,7 +5090,7 @@ def on_tg_action(c):
         )
     
     elif action == "back":
-        bot.answer_callback_query(c.id, "◀️ Назад")
+        safe_answer_callback_query(c.id, "◀️ Назад")
         clear_state(uid)
         send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
 
@@ -5083,7 +5102,7 @@ def on_threads_action(c):
     st = user_state.get(uid) or {}
     
     if action == "design":
-        bot.answer_callback_query(c.id, "📝 Переход к оформлению поста")
+        safe_answer_callback_query(c.id, "📝 Переход к оформлению поста")
         
         threads_text = st.get("threads_post_text", "")
         if threads_text:
@@ -5103,7 +5122,7 @@ def on_threads_action(c):
             st["step"] = "waiting_template"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -5116,7 +5135,7 @@ def on_threads_action(c):
             st["step"] = "waiting_photo"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -5127,12 +5146,12 @@ def on_threads_action(c):
         return
     
     if action == "edit":
-        bot.answer_callback_query(c.id, "✏️ Отправьте новый текст для Threads")
+        safe_answer_callback_query(c.id, "✏️ Отправьте новый текст для Threads")
         st["step"] = "waiting_edit_threads_text"
         user_state[uid] = st
         
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         
@@ -5145,7 +5164,7 @@ def on_threads_action(c):
         )
     
     elif action == "redo":
-        bot.answer_callback_query(c.id, "🔄 Переделываю пост для Threads...")
+        safe_answer_callback_query(c.id, "🔄 Переделываю пост для Threads...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Переделываю пост... (до 30 секунд)")
         
         loop = asyncio.new_event_loop()
@@ -5166,13 +5185,13 @@ def on_threads_action(c):
             st["threads_post_text"] = result
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             
             if st.get("photo_bytes"):
                 st["saved_photo_bytes"] = st["photo_bytes"]
             
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             
@@ -5200,7 +5219,7 @@ def on_threads_action(c):
             loop.close()
     
     elif action == "select_channel":
-        bot.answer_callback_query(c.id, "📢 Выбери канал")
+        safe_answer_callback_query(c.id, "📢 Выбери канал")
         if st.get("threads_post_text"):
             st["original_text"] = st["threads_post_text"]
             st["original_text_for_ai"] = st["threads_post_text"]
@@ -5213,7 +5232,7 @@ def on_threads_action(c):
         )
     
     elif action == "back":
-        bot.answer_callback_query(c.id, "◀️ Назад")
+        safe_answer_callback_query(c.id, "◀️ Назад")
         clear_state(uid)
         send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
 
@@ -5229,7 +5248,7 @@ def on_post_channel_select(c):
     st = user_state.get(uid) or {}
     
     if channel_type == "design_before_publish":
-        bot.answer_callback_query(c.id, "📝 Переход к оформлению поста")
+        safe_answer_callback_query(c.id, "📝 Переход к оформлению поста")
         
         current_text = st.get("original_text", "")
         if current_text:
@@ -5246,7 +5265,7 @@ def on_post_channel_select(c):
             st["step"] = "waiting_template"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -5259,7 +5278,7 @@ def on_post_channel_select(c):
             st["step"] = "waiting_photo"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -5270,9 +5289,9 @@ def on_post_channel_select(c):
         return
     
     if channel_type == "cancel":
-        bot.answer_callback_query(c.id, "Отменено")
+        safe_answer_callback_query(c.id, "Отменено")
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         if post_type == "tg" and st.get("tg_post_text"):
@@ -5332,11 +5351,11 @@ def on_post_channel_select(c):
         target_channel = CHANNEL_TEST
         channel_name = "ТЕСТОВЫЙ КАНАЛ"
     else:
-        bot.answer_callback_query(c.id, "❌ Неизвестный канал")
+        safe_answer_callback_query(c.id, "❌ Неизвестный канал")
         return
     
     if not target_channel:
-        bot.answer_callback_query(c.id, f"❌ Канал {channel_name} не настроен")
+        safe_answer_callback_query(c.id, f"❌ Канал {channel_name} не настроен")
         return
     
     try:
@@ -5349,7 +5368,7 @@ def on_post_channel_select(c):
             post_text = post_text + subscribe_link
         
         if not post_text:
-            bot.answer_callback_query(c.id, "❌ Нет текста для публикации")
+            safe_answer_callback_query(c.id, "❌ Нет текста для публикации")
             return
         
         # ===== ПУБЛИКАЦИЯ С ПРОВЕРКОЙ НА ТЕСТОВЫЙ КАНАЛ =====
@@ -5357,7 +5376,7 @@ def on_post_channel_select(c):
         
         if st.get("designed_video_id"):
             bot.send_video(target_channel, st["designed_video_id"], caption=post_text, parse_mode="HTML", supports_streaming=True)
-            bot.answer_callback_query(c.id, "Видео опубликовано ✅")
+            safe_answer_callback_query(c.id, "Видео опубликовано ✅")
         elif st.get("card_bytes"):
             if is_test:
                 try:
@@ -5369,7 +5388,7 @@ def on_post_channel_select(c):
                     bot.send_photo(target_channel, BytesIO(st["card_bytes"]), caption=post_text, parse_mode="HTML")
             else:
                 bot.send_photo(target_channel, BytesIO(st["card_bytes"]), caption=post_text, parse_mode="HTML")
-            bot.answer_callback_query(c.id, f"✅ Опубликовано в {channel_name} с оформлением")
+            safe_answer_callback_query(c.id, f"✅ Опубликовано в {channel_name} с оформлением")
         
         elif st.get("media_group", {}).get("photos") or st.get("media_group", {}).get("videos"):
             media_group = st.get("media_group", {"photos": [], "videos": []})
@@ -5466,12 +5485,12 @@ def on_post_channel_select(c):
                 logger.info(f"Published text only to {channel_name}")
             except Exception as e:
                 logger.error(f"Error sending text: {e}")
-                bot.answer_callback_query(c.id, "❌ Ошибка публикации")
+                safe_answer_callback_query(c.id, "❌ Ошибка публикации")
                 return
         
-        bot.answer_callback_query(c.id, f"✅ Опубликовано в {channel_name}")
+        safe_answer_callback_query(c.id, f"✅ Опубликовано в {channel_name}")
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         
@@ -5484,7 +5503,7 @@ def on_post_channel_select(c):
         
     except Exception as e:
         logger.error(f"Error publishing post to channel: {e}")
-        bot.answer_callback_query(c.id, "❌ Ошибка публикации")
+        safe_answer_callback_query(c.id, "❌ Ошибка публикации")
         send_message_with_retry(
             c.message.chat.id,
             f"❌ Не удалось опубликовать: {e}",
@@ -5499,7 +5518,7 @@ def on_select_channel(c):
     st = user_state.get(uid) or {}
     
     if channel_type == "design_before_publish":
-        bot.answer_callback_query(c.id, "📝 Переход к оформлению поста")
+        safe_answer_callback_query(c.id, "📝 Переход к оформлению поста")
         
         current_text = st.get("original_text", "")
         if current_text:
@@ -5516,7 +5535,7 @@ def on_select_channel(c):
             st["step"] = "waiting_template"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -5529,7 +5548,7 @@ def on_select_channel(c):
             st["step"] = "waiting_photo"
             user_state[uid] = st
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
             send_message_with_retry(
@@ -5540,9 +5559,9 @@ def on_select_channel(c):
         return
     
     if channel_type == "cancel":
-        bot.answer_callback_query(c.id, "Отменено")
+        safe_answer_callback_query(c.id, "Отменено")
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         if st.get("card_bytes"):
@@ -5579,7 +5598,7 @@ def on_select_channel(c):
         target_channel = CHANNEL_TEST
         channel_name = "ТЕСТОВЫЙ КАНАЛ"
     else:
-        bot.answer_callback_query(c.id, "❌ Неизвестный канал")
+        safe_answer_callback_query(c.id, "❌ Неизвестный канал")
         return
     
     try:
@@ -5601,7 +5620,7 @@ def on_select_channel(c):
         
         if st.get("designed_video_id"):
             bot.send_video(target_channel, st["designed_video_id"], caption=caption_text, parse_mode="HTML", supports_streaming=True)
-            bot.answer_callback_query(c.id, "Видео опубликовано ✅")
+            safe_answer_callback_query(c.id, "Видео опубликовано ✅")
         elif st.get("card_bytes"):
             if is_test:
                 try:
@@ -5628,7 +5647,7 @@ def on_select_channel(c):
                     caption=caption_text,
                     parse_mode="HTML"
                 )
-            bot.answer_callback_query(c.id, f"✅ Опубликовано в {channel_name} с оформлением")
+            safe_answer_callback_query(c.id, f"✅ Опубликовано в {channel_name} с оформлением")
         
         elif st.get("photo_bytes"):
             if is_test:
@@ -5656,14 +5675,14 @@ def on_select_channel(c):
                     caption=caption_text,
                     parse_mode="HTML"
                 )
-            bot.answer_callback_query(c.id, f"✅ Опубликовано в {channel_name} с фото")
+            safe_answer_callback_query(c.id, f"✅ Опубликовано в {channel_name} с фото")
         
         else:
             bot.send_message(target_channel, caption_text, parse_mode="HTML")
-            bot.answer_callback_query(c.id, f"✅ Текст опубликован в {channel_name}")
+            safe_answer_callback_query(c.id, f"✅ Текст опубликован в {channel_name}")
         
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         
@@ -5676,7 +5695,7 @@ def on_select_channel(c):
         
     except Exception as e:
         logger.error(f"Error publishing to channel: {e}")
-        bot.answer_callback_query(c.id, "❌ Ошибка публикации")
+        safe_answer_callback_query(c.id, "❌ Ошибка публикации")
         send_message_with_retry(
             c.message.chat.id,
             f"❌ Не удалось опубликовать: {e}",
@@ -5689,7 +5708,7 @@ def on_action(call):
     uid = call.from_user.id
     st = user_state.get(uid)
     if not st or st.get("step") != "waiting_action":
-        bot.answer_callback_query(call.id, "Нет активного превью.")
+        safe_answer_callback_query(call.id, "Нет активного превью.")
         return
     if call.data == "publish":
         try:
@@ -5710,34 +5729,34 @@ def on_action(call):
             if st.get("designed_video_id"):
                 channel = os.getenv("CHANNEL_USERNAME", "").strip()
                 if not channel:
-                    bot.answer_callback_query(call.id, "Канал не настроен")
+                    safe_answer_callback_query(call.id, "Канал не настроен")
                     return
                 if not channel.startswith("@"): channel = "@" + channel
                 bot.send_video(channel, st["designed_video_id"], caption=caption, parse_mode="HTML", supports_streaming=True)
-                bot.answer_callback_query(call.id, "Опубликовано ✅")
+                safe_answer_callback_query(call.id, "Опубликовано ✅")
             elif photo_to_send:
                 channel = os.getenv("CHANNEL_USERNAME", "").strip()
                 if channel and not channel.startswith("@"):
                     channel = "@" + channel
                 if channel:
                     send_photo_with_retry(channel, BytesIO(photo_to_send), caption=caption, parse_mode="HTML")
-                    bot.answer_callback_query(call.id, "Опубликовано ✅")
+                    safe_answer_callback_query(call.id, "Опубликовано ✅")
                 else:
-                    bot.answer_callback_query(call.id, "❌ Канал не настроен")
+                    safe_answer_callback_query(call.id, "❌ Канал не настроен")
                 send_message_with_retry(call.message.chat.id, "Готово ✅", reply_markup=main_menu_kb())
             else:
-                bot.answer_callback_query(call.id, "❌ Нет фото для публикации")
+                safe_answer_callback_query(call.id, "❌ Нет фото для публикации")
             clear_state(uid)
         except Exception as e:
             logger.error(f"Error publishing: {e}")
-            bot.answer_callback_query(call.id, "Ошибка публикации")
+            safe_answer_callback_query(call.id, "Ошибка публикации")
     elif call.data == "edit_text":
         st["step"] = "waiting_title"
         user_state[uid] = st
-        bot.answer_callback_query(call.id, "Ок")
+        safe_answer_callback_query(call.id, "Ок")
         send_message_with_retry(call.message.chat.id, "Пришли новый ЗАГОЛОВОК.", reply_markup=main_menu_kb())
     elif call.data == "cancel":
-        bot.answer_callback_query(call.id, "Отменено")
+        safe_answer_callback_query(call.id, "Отменено")
         clear_state(uid)
         send_message_with_retry(call.message.chat.id, "Отменил ❌", reply_markup=main_menu_kb())
 
@@ -5748,11 +5767,11 @@ def on_publish_to_channel(c):
     st = user_state.get(uid) or {}
     
     if not st or st.get("step") not in ["waiting_action", "waiting_after_ai"]:
-        bot.answer_callback_query(c.id, "Нет активного поста. Начни с «Оформить пост» или обработай текст через ИИ.")
+        safe_answer_callback_query(c.id, "Нет активного поста. Начни с «Оформить пост» или обработай текст через ИИ.")
         return
     
     if not CHANNEL_MN and not CHANNEL_CHP and not CHANNEL_AFISHA and not CHANNEL_PROBNY_MN and not CHANNEL_TEST:
-        bot.answer_callback_query(c.id, "❌ Каналы не настроены")
+        safe_answer_callback_query(c.id, "❌ Каналы не настроены")
         send_message_with_retry(c.message.chat.id, "❌ Ни один канал для публикации не настроен.", reply_markup=main_menu_kb())
         return
     
@@ -5767,11 +5786,11 @@ def on_publish_to_channel(c):
         st["original_text"] = full_text
     
     try:
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
     except:
         pass
     
-    bot.answer_callback_query(c.id, "📢 Выбери канал для публикации")
+    safe_answer_callback_query(c.id, "📢 Выбери канал для публикации")
     send_message_with_retry(
         c.message.chat.id,
         "📢 <b>Выбери канал для публикации:</b>",
@@ -5863,7 +5882,7 @@ def video_template_preview(uid, chat_id, watermark=None):
         logger.exception("Template video failed")
         bot.send_message(chat_id, "❌ Не удалось оформить видео. Проверьте FFmpeg и размер исходника (до 20 МБ для скачивания через Telegram Bot API).", reply_markup=template_kb())
     finally:
-        try: bot.delete_message(chat_id, status.message_id)
+        try: safe_delete_message(chat_id, status.message_id)
         except Exception: pass
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("tpl:"))
@@ -5876,10 +5895,10 @@ def on_tpl(c):
     if tpl == "watermark":
         st["step"] = "waiting_watermark_type"
         user_state[uid] = st
-        bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+        safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
         send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
         return
@@ -5899,7 +5918,7 @@ def on_tpl(c):
             user_state[uid] = st
             template_names = {"MN": "МН", "MN_TG": "МН ТГ", "CHP": "ЧП ВМ", "MN2": "МН 2"}
             template_name = template_names.get(tpl, tpl)
-            bot.answer_callback_query(c.id, f"Шаблон {template_name} выбран ✅")
+            safe_answer_callback_query(c.id, f"Шаблон {template_name} выбран ✅")
             
             title_display = f"\n📌 <b>Заголовок:</b> {html.escape(st['title'])}" if st.get("title") else ""
             send_message_with_retry(c.message.chat.id, 
@@ -5910,29 +5929,40 @@ def on_tpl(c):
             user_state[uid] = st
             template_names = {"MN": "МН", "MN_TG": "МН ТГ", "CHP": "ЧП ВМ", "MN2": "МН 2"}
             template_name = template_names.get(tpl, tpl)
-            bot.answer_callback_query(c.id, f"Шаблон {template_name} выбран ✅")
+            safe_answer_callback_query(c.id, f"Шаблон {template_name} выбран ✅")
             send_message_with_retry(c.message.chat.id, f"📰 Выбран шаблон <b>{template_name}</b>\n\nТеперь пришли фото 📷", parse_mode="HTML")
     
     elif tpl == "AM":
+        st["text_position"] = TEXT_POSITION_TOP
+        user_state[uid] = st
+        safe_answer_callback_query(c.id, "Шаблон АМ выбран ✅")
         if has_photo:
-            st["step"] = "waiting_text_position"
-            user_state[uid] = st
-            bot.answer_callback_query(c.id, "Шаблон АМ выбран ✅")
-            title_display = f"\n📌 <b>Заголовок:</b> {html.escape(st['title'])}" if st.get("title") else ""
-            send_message_with_retry(c.message.chat.id, 
-                f"✨ Выбран шаблон <b>АМ</b>{title_display}\n\n📸 Фото уже есть!\n\n<b>Где разместить текст?</b>\n⬆️ Сверху или ⬇️ Снизу",
-                parse_mode="HTML", reply_markup=text_position_kb())
-        else:
-            st["step"] = "waiting_photo"
-            user_state[uid] = st
-            bot.answer_callback_query(c.id, "Шаблон АМ выбран ✅")
-            send_message_with_retry(c.message.chat.id, f"✨ Выбран шаблон <b>АМ</b>\n\nТеперь пришли фото 📷", parse_mode="HTML")
-    
+            safe_delete_message(c.message.chat.id, c.message.message_id)
+            if st.get("title"):
+                if has_design_video(st):
+                    video_template_preview(uid, c.message.chat.id)
+                else:
+                    try:
+                        card = make_card(st["photo_bytes"], st["title"], "AM", text_position=TEXT_POSITION_TOP)
+                        st["card_bytes"] = card.getvalue()
+                        st["step"] = "waiting_action"
+                        caption = build_caption_html(st["title"], st.get("body_raw", ""))
+                        send_photo_with_retry(c.message.chat.id, BytesIO(st["card_bytes"]), caption=caption, parse_mode="HTML", reply_markup=preview_kb())
+                    except Exception as e:
+                        logger.exception("Error creating AM card")
+                        send_message_with_retry(c.message.chat.id, f"❌ Ошибка при создании карточки: {e}", reply_markup=template_kb())
+            else:
+                st["step"] = "waiting_title"
+                send_message_with_retry(c.message.chat.id, "✏️ Теперь отправь <b>ЗАГОЛОВОК</b>:", parse_mode="HTML")
+            return
+        st["step"] = "waiting_photo"
+        send_message_with_retry(c.message.chat.id, "✨ Выбран шаблон <b>АМ</b>\n\nТеперь пришли фото или видео 📷", parse_mode="HTML")
+
     elif tpl == "AM2":
         if has_photo:
             st["step"] = "waiting_text_position_am2"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "Шаблон АМ 2 выбран ✅")
+            safe_answer_callback_query(c.id, "Шаблон АМ 2 выбран ✅")
             title_display = f"\n📌 <b>Заголовок:</b> {html.escape(st['title'])}" if st.get("title") else ""
             send_message_with_retry(c.message.chat.id, 
                 f"🎨 Выбран шаблон <b>АМ 2</b>{title_display}\n\n📐 <b>Выбери расположение текста:</b>",
@@ -5940,7 +5970,7 @@ def on_tpl(c):
         else:
             st["step"] = "waiting_photo_am2"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "Шаблон АМ 2 выбран ✅")
+            safe_answer_callback_query(c.id, "Шаблон АМ 2 выбран ✅")
             send_message_with_retry(c.message.chat.id, f"🎨 Выбран шаблон <b>АМ 2</b>\n\n📸 Пришли фото:", parse_mode="HTML")
     
     elif tpl == "FDR_POST":
@@ -5948,48 +5978,48 @@ def on_tpl(c):
             if st.get("title"):
                 st["step"] = "waiting_highlight_phrase_fdr_post"
                 user_state[uid] = st
-                bot.answer_callback_query(c.id, "Шаблон 'Пост ФДР' выбран ✅")
+                safe_answer_callback_query(c.id, "Шаблон 'Пост ФДР' выбран ✅")
                 send_message_with_retry(c.message.chat.id, 
                     f"💜 Выбран шаблон <b>Пост ФДР</b>\n\n<b>Заголовок сохранён:</b>\n«{st['title']}»\n\n✏️ Отправь слова для выделения цветом (через пробел):",
                     parse_mode="HTML")
             else:
                 st["step"] = "waiting_title_fdr_post"
                 user_state[uid] = st
-                bot.answer_callback_query(c.id, "Шаблон 'Пост ФДР' выбран ✅")
+                safe_answer_callback_query(c.id, "Шаблон 'Пост ФДР' выбран ✅")
                 send_message_with_retry(c.message.chat.id, f"💜 Выбран шаблон <b>Пост ФДР</b>\n\n✏️ Теперь отправь <b>ЗАГОЛОВОК</b>:", parse_mode="HTML")
         else:
             st["step"] = "waiting_photo_fdr_post"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "Шаблон 'Пост ФДР' выбран ✅")
+            safe_answer_callback_query(c.id, "Шаблон 'Пост ФДР' выбран ✅")
             send_message_with_retry(c.message.chat.id, f"💜 Выбран шаблон <b>Пост ФДР</b>\n\n📸 Пришли фото:", parse_mode="HTML")
     
     elif tpl == "FDR_STORY":
         if has_design_video(st) and st.get("title") and st.get("body_raw"):
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "Оформляю сторис")
+            safe_answer_callback_query(c.id, "Оформляю сторис")
             video_template_preview(uid, c.message.chat.id)
             return
         if has_photo:
             if st.get("title"):
                 st["step"] = "waiting_body_fdr"
                 user_state[uid] = st
-                bot.answer_callback_query(c.id, "Шаблон 'Сторис ФДР' выбран ✅")
+                safe_answer_callback_query(c.id, "Шаблон 'Сторис ФДР' выбран ✅")
                 send_message_with_retry(c.message.chat.id, 
                     f"📱 Выбран шаблон <b>Сторис ФДР</b>\n\n<b>Заголовок сохранён:</b>\n«{st['title']}»\n\n✏️ Теперь отправь основной текст для сторис:",
                     parse_mode="HTML")
             else:
                 st["step"] = "waiting_title_fdr"
                 user_state[uid] = st
-                bot.answer_callback_query(c.id, "Шаблон 'Сторис ФДР' выбран ✅")
+                safe_answer_callback_query(c.id, "Шаблон 'Сторис ФДР' выбран ✅")
                 send_message_with_retry(c.message.chat.id, f"📱 Выбран шаблон <b>Сторис ФДР</b>\n\n✏️ Теперь отправь <b>ЗАГОЛОВОК</b> для сторис:", parse_mode="HTML")
         else:
             st["step"] = "waiting_photo_fdr_story"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "Шаблон 'Сторис ФДР' выбран ✅")
+            safe_answer_callback_query(c.id, "Шаблон 'Сторис ФДР' выбран ✅")
             send_message_with_retry(c.message.chat.id, "📱 Выбран шаблон <b>Сторис ФДР</b>\n\n📸 Пришли фото:", parse_mode="HTML")
     
     try:
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
     except:
         pass
 
@@ -6003,8 +6033,9 @@ def on_text_position(c):
     st["text_position"] = position
     position_text = "сверху" if position == "top" else "снизу"
     
+    safe_answer_callback_query(c.id, "Оформляю видео" if has_design_video(st) and st.get("title") else f"Текст будет {position_text} ✅")
     if has_design_video(st) and st.get("title"):
-        bot.answer_callback_query(c.id, "Оформляю видео")
+        safe_delete_message(c.message.chat.id, c.message.message_id)
         user_state[uid] = st
         video_template_preview(uid, c.message.chat.id)
         return
@@ -6016,26 +6047,22 @@ def on_text_position(c):
             st["card_bytes"] = card.getvalue()
             st["step"] = "waiting_action"
             user_state[uid] = st
-            caption = build_caption_html(st["title"], st["body_raw"])
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            caption = build_caption_html(st["title"], st.get("body_raw", ""))
             send_photo_with_retry(c.message.chat.id, BytesIO(st["card_bytes"]), 
                                 caption=f"✅ Текст расположен <b>{position_text}</b>\n\n{caption}", 
                                 parse_mode="HTML", reply_markup=preview_kb())
-            bot.answer_callback_query(c.id, f"Текст будет {position_text} ✅")
         except Exception as e:
             logger.error(f"Error creating card: {e}")
-            bot.answer_callback_query(c.id, f"❌ Ошибка: {e}")
             send_message_with_retry(c.message.chat.id, f"❌ Ошибка при создании карточки: {e}")
     else:
         st["step"] = "waiting_title"
         user_state[uid] = st
-        bot.answer_callback_query(c.id, f"Текст будет {position_text} ✅")
         send_message_with_retry(c.message.chat.id, 
             f"✅ Текст будет расположен <b>{position_text}</b> фотографии.\n\n✏️ Теперь отправь <b>ЗАГОЛОВОК</b> (он будет на фото):",
             parse_mode="HTML")
     
     try:
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
     except:
         pass
 
@@ -6053,17 +6080,17 @@ def on_am2_text_position(c):
         st["step"] = "waiting_date_place_choice_am2"
         user_state[uid] = st
         pos_text = "сверху" if position == "top" else "снизу"
-        bot.answer_callback_query(c.id, f"Текст будет {pos_text} ✅")
+        safe_answer_callback_query(c.id, f"Текст будет {pos_text} ✅")
         send_message_with_retry(c.message.chat.id, f"✅ Текст будет расположен <b>{pos_text}</b>\n\n<b>Заголовок сохранён:</b>\n«{st['title']}»\n\n📅 <b>Добавить дату и место?</b>", parse_mode="HTML", reply_markup=add_date_place_kb())
     else:
         st["step"] = "waiting_title_am2"
         user_state[uid] = st
         pos_text = "сверху" if position == "top" else "снизу"
-        bot.answer_callback_query(c.id, f"Текст будет {pos_text} ✅")
+        safe_answer_callback_query(c.id, f"Текст будет {pos_text} ✅")
         send_message_with_retry(c.message.chat.id, f"✅ Текст будет расположен <b>{pos_text}</b>\n\n✏️ Теперь отправь <b>ЗАГОЛОВОК</b>:", parse_mode="HTML")
     
     try:
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
     except:
         pass
 
@@ -6078,7 +6105,7 @@ def on_am2_date_place_choice(c):
     if choice == "yes":
         st["step"] = "waiting_date_am2"
         user_state[uid] = st
-        bot.answer_callback_query(c.id, "Добавляем дату и место ✅")
+        safe_answer_callback_query(c.id, "Добавляем дату и место ✅")
         send_message_with_retry(c.message.chat.id, f"✏️ <b>Введи ДАТУ</b>:", parse_mode="HTML")
     else:
         st["date"] = ""
@@ -6098,7 +6125,7 @@ def on_am2_date_place_choice(c):
         except Exception as e:
             send_message_with_retry(c.message.chat.id, f"❌ Ошибка: {e}")
     try:
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
     except:
         pass
 
@@ -6114,18 +6141,18 @@ def on_am2_color_select(c):
         st["highlight_word"] = ""
         st["highlight_color"] = None
         st["is_yellow"] = False
-        bot.answer_callback_query(c.id, "Без выделения ✅")
+        safe_answer_callback_query(c.id, "Без выделения ✅")
     else:
         st["highlight_word"] = st.get("temp_highlight_word", "")
         st["highlight_color"] = HIGHLIGHT_COLORS.get(color_key)
         st["is_yellow"] = (color_key == "yellow")
         color_names = {"red": "красный", "yellow": "желтый", "blue": "голубой"}
-        bot.answer_callback_query(c.id, f"Выбран {color_names.get(color_key)} цвет ✅")
+        safe_answer_callback_query(c.id, f"Выбран {color_names.get(color_key)} цвет ✅")
     st["step"] = "waiting_rubric_am2"
     user_state[uid] = st
     send_message_with_retry(c.message.chat.id, f"✏️ <b>Введи РУБРИКУ</b>:", parse_mode="HTML")
     try:
-        bot.delete_message(c.message.chat.id, c.message.message_id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
     except:
         pass
 
@@ -6136,7 +6163,7 @@ def on_add_watermark(c):
     st = user_state.get(uid) or {}
     
     if not st.get("photo_bytes") and not st.get("saved_photo_bytes") and not has_design_video(st):
-        bot.answer_callback_query(c.id, "⚠️ Нет фото для водяного знака")
+        safe_answer_callback_query(c.id, "⚠️ Нет фото для водяного знака")
         send_message_with_retry(c.message.chat.id, "⚠️ Не найдено фото.", reply_markup=main_menu_kb())
         return
     
@@ -6145,7 +6172,7 @@ def on_add_watermark(c):
     
     st["step"] = "waiting_watermark_type"
     user_state[uid] = st
-    bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+    safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
     send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
 
 
@@ -6157,7 +6184,7 @@ def on_article_action(c):
     
     if action == "design":
         if not st.get("extracted_text"):
-            bot.answer_callback_query(c.id, "❌ Нет текста для оформления")
+            safe_answer_callback_query(c.id, "❌ Нет текста для оформления")
             return
         
         st["original_text"] = st.get("extracted_text", "")
@@ -6170,19 +6197,19 @@ def on_article_action(c):
         st["step"] = "waiting_template"
         user_state[uid] = st
         
-        bot.answer_callback_query(c.id, "📝 Выбери шаблон для оформления")
+        safe_answer_callback_query(c.id, "📝 Выбери шаблон для оформления")
         send_message_with_retry(c.message.chat.id, f"📝 <b>Заголовок сохранён:</b>\n«{st['title']}»\n\nВыбери шаблон оформления.", parse_mode="HTML", reply_markup=template_kb())
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
     
     elif action == "ai":
         if not st.get("extracted_text"):
-            bot.answer_callback_query(c.id, "❌ Нет текста для обработки")
+            safe_answer_callback_query(c.id, "❌ Нет текста для обработки")
             return
         
-        bot.answer_callback_query(c.id, "🤖 Обрабатываю текст через ИИ...")
+        safe_answer_callback_query(c.id, "🤖 Обрабатываю текст через ИИ...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Обрабатываю текст в DeepSeek AI...")
         
         loop = asyncio.new_event_loop()
@@ -6198,10 +6225,10 @@ def on_article_action(c):
             st["step"] = "waiting_after_ai"
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             send_message_with_retry(c.message.chat.id, formatted_text, parse_mode="HTML", reply_markup=after_ai_kb())
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
         except Exception as e:
@@ -6212,10 +6239,10 @@ def on_article_action(c):
     
     elif action == "tg":
         if not st.get("extracted_text"):
-            bot.answer_callback_query(c.id, "❌ Нет текста для обработки")
+            safe_answer_callback_query(c.id, "❌ Нет текста для обработки")
             return
         
-        bot.answer_callback_query(c.id, "📱 Сокращаю текст для Telegram...")
+        safe_answer_callback_query(c.id, "📱 Сокращаю текст для Telegram...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Сокращаю текст до 500 символов...")
         
         loop = asyncio.new_event_loop()
@@ -6233,7 +6260,7 @@ def on_article_action(c):
             
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             
             media_info = ""
             if st.get("extracted_images"):
@@ -6246,7 +6273,7 @@ def on_article_action(c):
                 reply_markup=post_action_kb("tg")
             )
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
         except Exception as e:
@@ -6257,10 +6284,10 @@ def on_article_action(c):
     
     elif action == "threads":
         if not st.get("extracted_text"):
-            bot.answer_callback_query(c.id, "❌ Нет текста для обработки")
+            safe_answer_callback_query(c.id, "❌ Нет текста для обработки")
             return
         
-        bot.answer_callback_query(c.id, "📱 Сокращаю текст для Тредс...")
+        safe_answer_callback_query(c.id, "📱 Сокращаю текст для Тредс...")
         processing_msg = bot.send_message(c.message.chat.id, "⏳ Сокращаю текст до 400 символов...")
         
         loop = asyncio.new_event_loop()
@@ -6278,7 +6305,7 @@ def on_article_action(c):
             
             user_state[uid] = st
             
-            bot.delete_message(c.message.chat.id, processing_msg.message_id)
+            safe_delete_message(c.message.chat.id, processing_msg.message_id)
             
             media_info = ""
             if st.get("extracted_images"):
@@ -6291,7 +6318,7 @@ def on_article_action(c):
                 reply_markup=post_action_kb("threads")
             )
             try:
-                bot.delete_message(c.message.chat.id, c.message.message_id)
+                safe_delete_message(c.message.chat.id, c.message.message_id)
             except:
                 pass
         except Exception as e:
@@ -6306,25 +6333,25 @@ def on_article_action(c):
             st["saved_photo_bytes"] = st["extracted_images"][0]
             st["step"] = "waiting_watermark_type"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+            safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
             send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
         else:
             st["step"] = "waiting_watermark_type"
             user_state[uid] = st
-            bot.answer_callback_query(c.id, "💧 Выбери тип водяного знака")
+            safe_answer_callback_query(c.id, "💧 Выбери тип водяного знака")
             send_message_with_retry(c.message.chat.id, "💧 <b>Выбери тип водяного знака:</b>", parse_mode="HTML", reply_markup=watermark_type_kb())
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
     
     elif action == "publish":
         if not CHANNEL_MN and not CHANNEL_CHP and not CHANNEL_AFISHA and not CHANNEL_TEST:
-            bot.answer_callback_query(c.id, "❌ Каналы не настроены")
+            safe_answer_callback_query(c.id, "❌ Каналы не настроены")
             send_message_with_retry(c.message.chat.id, "❌ Ни один канал для публикации не настроен.", reply_markup=main_menu_kb())
             return
         
-        bot.answer_callback_query(c.id, "📢 Выбери канал для публикации")
+        safe_answer_callback_query(c.id, "📢 Выбери канал для публикации")
         st["original_text"] = st.get("extracted_text", "")
         title, body = split_title_and_body(st["original_text"])
         st["title"] = clean_title_for_card(title)
@@ -6332,7 +6359,7 @@ def on_article_action(c):
         user_state[uid] = st
         send_message_with_retry(c.message.chat.id, "📢 <b>Выбери канал для публикации текста:</b>", parse_mode="HTML", reply_markup=channel_selection_kb())
         try:
-            bot.delete_message(c.message.chat.id, c.message.message_id)
+            safe_delete_message(c.message.chat.id, c.message.message_id)
         except:
             pass
 
@@ -6445,7 +6472,7 @@ def render_direct_video(uid, chat_id):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("dv:"))
 def on_direct_video_callback(c):
-    bot.answer_callback_query(c.id)
+    safe_answer_callback_query(c.id)
     uid = c.from_user.id
     st = user_state.get(uid, {})
     if c.data == "dv:cancel":
@@ -6623,7 +6650,7 @@ def handle_article_link(message):
             return
         
         try:
-            bot.delete_message(message.chat.id, processing_msg.message_id)
+            safe_delete_message(message.chat.id, processing_msg.message_id)
         except:
             pass
         
@@ -6946,7 +6973,7 @@ def on_text(message):
         asyncio.set_event_loop(loop)
         try:
             result = loop.run_until_complete(process_text_with_deepseek(text))
-            bot.delete_message(message.chat.id, processing_msg.message_id)
+            safe_delete_message(message.chat.id, processing_msg.message_id)
             title, body = split_title_and_body(result)
             st["title"] = clean_title_for_card(title)
             st["body_raw"] = body
@@ -6955,7 +6982,7 @@ def on_text(message):
             user_state[uid] = st
             send_message_with_retry(message.chat.id, f"✍️ <b>Результат:</b>\n\n{result}", parse_mode="HTML", reply_markup=main_menu_kb())
         except Exception as e:
-            bot.delete_message(message.chat.id, processing_msg.message_id)
+            safe_delete_message(message.chat.id, processing_msg.message_id)
             send_message_with_retry(message.chat.id, f"❌ Ошибка: {e}", reply_markup=main_menu_kb())
         finally:
             loop.close()
@@ -7184,7 +7211,7 @@ def on_photo_or_document(message):
             processing_msg = bot.reply_to(message, "⏳ Улучшаю качество...")
             enhanced = enhance_image_simple(photo_bytes)
             bot.send_document(message.chat.id, document=enhanced, visible_file_name="enhanced_photo.jpg", caption="✨ Фото улучшено!")
-            bot.delete_message(message.chat.id, processing_msg.message_id)
+            safe_delete_message(message.chat.id, processing_msg.message_id)
             clear_state(uid)
             return
         except Exception as e:
@@ -7208,7 +7235,7 @@ def on_photo_or_document(message):
                 result = apply_watermark_chp(photo_bytes)
                 caption = "💧 Водяной знак <b>ЧП Минск</b> нанесён!"
             bot.send_document(message.chat.id, document=result, visible_file_name=f"watermark_{wm_type}.jpg", caption=caption, parse_mode="HTML")
-            bot.delete_message(message.chat.id, processing_msg.message_id)
+            safe_delete_message(message.chat.id, processing_msg.message_id)
             clear_state(uid)
             return
         except Exception as e:
