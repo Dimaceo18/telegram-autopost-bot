@@ -3391,7 +3391,10 @@ def on_watermark_type(c):
     if has_design_video(st):
         safe_answer_callback_query(c.id, "Наношу водяной знак")
         if not st.get("designed_video_id"):
-            _send_plain_video_watermark(c.message.chat.id, st.get("video_file_id") or st["video_info"]["file_id"], wm_type)
+            file_id = st.get("video_file_id") or st["video_info"]["file_id"]
+            clear_state(uid)
+            _send_plain_video_watermark(c.message.chat.id, file_id, wm_type)
+            send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
             return
         user_state[uid] = st
         video_template_preview(uid, c.message.chat.id, wm_type)
@@ -3461,8 +3464,7 @@ def on_watermark_type(c):
         else:
             st["photo_bytes"] = watermarked_photo
             st["saved_photo_bytes"] = watermarked_photo
-            st["step"] = "waiting_watermark_photo"
-            user_state[uid] = st
+            clear_state(uid)
             safe_delete_message(c.message.chat.id, c.message.message_id)
             send_photo_with_retry(c.message.chat.id, BytesIO(watermarked_photo),
                 caption=f"💧 <b>Водяной знак «{watermark_name}» нанесён!</b>", parse_mode="HTML")
@@ -4588,8 +4590,8 @@ def _crop_video_bytes(data, w, h, watermark=None, raised=True):
                 return out
         raise ValueError("Не удалось уменьшить видео до 50 МБ.")
 
-def _run_crop(uid, chat_id, fmt, watermark=None):
-    st = user_state.get(uid) or {}
+def _run_crop(uid, chat_id, fmt, watermark=None, st=None):
+    st = st if st is not None else (user_state.get(uid) or {})
     w, h = CROP_FORMATS[fmt]
     photos = st.get("crop_photos", [])
     videos = st.get("crop_videos", [])
@@ -4638,7 +4640,6 @@ def _run_crop(uid, chat_id, fmt, watermark=None):
         except Exception as exc:
             logger.exception("Crop video failed")
             failures.append(f"Видео {i}: {exc}")
-    st["step"] = "idle"
     message = f"✅ Готово: {success} медиа в формате {fmt}." if success else "❌ Не удалось обрезать медиа."
     if failures:
         message += "\n" + "\n".join(failures[:5])
@@ -4684,9 +4685,10 @@ def on_crop_watermark(c):
         return
     if choice not in ("mn","chp","logo_mn","none"):
         return
-    st["step"] = "crop_processing"
+    job_state = dict(st)
+    clear_state(uid)
     send_message_with_retry(c.message.chat.id, "⏳ Обрабатываю фото и видео…")
-    threading.Thread(target=_run_crop, args=(uid,c.message.chat.id,st["crop_format"],None if choice == "none" else choice),daemon=True).start()
+    threading.Thread(target=_run_crop, args=(uid,c.message.chat.id,job_state["crop_format"],None if choice == "none" else choice,job_state),daemon=True).start()
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("repost:"))
 def on_repost_action(c):
@@ -6601,14 +6603,17 @@ def _send_plain_video_watermark(chat_id, file_id, kind):
         logger.exception("Video watermark failed")
         send_message_with_retry(chat_id, f"❌ Ошибка: {exc}")
 
-@bot.message_handler(content_types=["video", "document"], func=lambda m: (user_state.get(m.from_user.id) or {}).get("step") == "waiting_watermark_photo" and (m.content_type == "video" or (getattr(m.document,"mime_type", "") or "").startswith("video/")))
+@bot.message_handler(content_types=["video", "document"], func=lambda m: (user_state.get(m.from_user.id) or {}).get("step") == "waiting_watermark_photo" and not (getattr(m, "forward_origin", None) or m.forward_from_chat or m.forward_from or getattr(m, "media_group_id", None) or m.caption) and (m.content_type == "video" or (getattr(m.document,"mime_type", "") or "").startswith("video/")))
 def on_waiting_watermark_video(message):
     st = user_state[message.from_user.id]
     media = message.video if message.content_type == "video" else message.document
     if getattr(media,"duration",0) > 120:
         send_message_with_retry(message.chat.id,"❌ Пришлите видео до 2 минут.")
         return
-    _send_plain_video_watermark(message.chat.id, media.file_id, st.get("watermark_type","mn"))
+    kind = st.get("watermark_type", "mn")
+    clear_state(message.from_user.id)
+    _send_plain_video_watermark(message.chat.id, media.file_id, kind)
+    send_message_with_retry(message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
 
 @bot.message_handler(content_types=["text", "photo", "video", "document", "audio", "animation", "voice", "video_note"], 
                      func=lambda message: bool(getattr(message, "forward_origin", None) or message.forward_from_chat or message.forward_from))
@@ -6638,7 +6643,7 @@ def handle_forwarded_message(message):
         user = message.forward_from
         source_info = f"@{user.username}" if user.username else f"{user.first_name}"
     
-    st = user_state.get(uid) or {}
+    st = {}
     
     if original_text:
         title, body = split_title_and_body(original_text)
@@ -7317,7 +7322,13 @@ def on_photo_or_document(message):
             bot.reply_to(message, f"❌ Ошибка: {e}")
             return
     
+    if st.get("step") == "waiting_watermark_photo" and message.caption:
+        clear_state(uid)
+        handle_forwarded_message(message)
+        return
+
     if st.get("step") == "waiting_watermark_photo":
+        clear_state(uid)
         try:
             file_id = message.photo[-1].file_id if message.content_type == "photo" else message.document.file_id
             photo_bytes = tg_file_bytes(file_id)
@@ -7337,7 +7348,7 @@ def on_photo_or_document(message):
                 caption = "💧 Водяной знак <b>ЧП Минск</b> нанесён!"
             bot.send_document(message.chat.id, document=result, visible_file_name=f"watermark_{wm_type}.jpg", caption=caption, parse_mode="HTML")
             safe_delete_message(message.chat.id, processing_msg.message_id)
-            clear_state(uid)
+            send_message_with_retry(message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
             return
         except Exception as e:
             logger.error(f"Error applying watermark: {e}")
@@ -7355,7 +7366,7 @@ def on_photo_or_document(message):
         user_state[uid] = st
         bot.reply_to(message, "📝 Выберите заголовок для видео:", reply_markup=direct_video_title_kb(bool(st["direct_video_title"])))
         return
-    if message.video and message.caption:
+    if (message.video or message.photo or message.document) and message.caption:
         handle_forwarded_message(message)
         return
     step = st.get("step")
