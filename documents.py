@@ -29,7 +29,7 @@ def generate(c,o):
  from num2words import num2words
  t=tariffs(); tariff=t[o['tariff']]; price=tariff[o['mode']]; split=t['разбивка_сумм'][str(price)]; a,b=split['разработка'],split['размещение']; assert a+b==price
  d=datetime.strptime(o['date'],'%d.%m.%Y'); act=datetime.strptime(o['act'],'%d.%m.%Y'); n=o['number']; sn=o['invoice']; an=o['actnum']; words=num2words(price,lang='ru')+' белорусских рублей'; urls='\n'.join(p['url']+(' + Stories' if o['mode']=='цена_пост_stories' and 'instagram' in p['url'] else '') for p in tariff['площадки']); req=f"УНП: {c['unp']}\nР/С: {c['iban']} в {c['bank']}, БИК: {c['bic']}"; intro=f"{c['full']} в лице {c['sign_clause']}"; files=[]
- doc=Document(BASE/'templates/dogovor.docx')
+ doc=Document(BASE/'dogovor.docx')
  pairs={'№410':'№'+n,'«30» октября 2026 г.':f'«{d.day}» {MONTHS[d.month-1]} {d.year} г.','Общество с ограниченной ответственностью «Школа Вокала Фа Соль» в лице заместителя директора Запрегаева К.В., действующей на основании доверенности №109 от 16.09.2026г':intro,'31.12.2026':f'31.12.{d.year}','ООО “ШКОЛА ВОКАЛА ФА СОЛЬ”':c['name'],' Адрес: БЕЛАРУСЬ, Г. МИНСК, ул. Кульман 9, ':'Адрес: '+c['address'],'УНП: 193607762 ': 'УНП: '+c['unp'],'Р/С: BY47ALFA30122B37600010270000 в BYN в ЗАО «Альфа-Банк», БИК: ALFABY2X”':req.split('\n')[1],'Запрегаев К.В.':c['sign']}
  for p in doc.element.xpath('.//w:p'):
   for old,new in pairs.items():replace(p,old,new)
@@ -37,7 +37,7 @@ def generate(c,o):
   f=io.BytesIO(); obj.save(f); f.seek(0); f.name=name; files.append(f)
  save(doc,f'Договор {n}.docx')
  for kind in ('schet','akt'):
-  wb=load_workbook(BASE/f'templates/{kind}.xlsx'); w=wb.active
+  wb=load_workbook(BASE/f'{kind}.xlsx'); w=wb.active
   if kind=='schet':
    vals={'F3':f'Счет-фактура №{sn} согласно договору №{n}','F5':date_ru(d)+' года','D12':c['name'],'D14':c['address'],'C15':req,'C19':'Разработка макета рекламного объявления (текста и фото)','F19':a,'G19':a,'C20':'Размещение рекламных объявлений: '+tariff['название'],'C21':urls,'E21':1,'F21':b,'G21':b,'E33':2,'F33':price,'C34':'К оплате (без НДС): '+words,'C42':c['role']+' '+c['sign']}; name=f'Счёт {sn} - {n}.xlsx'; w.row_dimensions[21].height=min(400,max(w.row_dimensions[21].height or 15,15*len(urls.splitlines())))
   else:
