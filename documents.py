@@ -6,6 +6,9 @@ BASE=Path(__file__).resolve().parent
 BTN='📑 Документы'
 BACK='↩️ Главное меню'
 NEW='➕ Новый контрагент'
+DELETE='🗑 Удалить контрагента'
+DELETE_YES='Да, удалить'
+DELETE_NO='Не удалять'
 CANCEL='❌ Отмена'
 MONTHS='января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
 def date_ru(d): return f'{d.day} {MONTHS[d.month-1]} {d.year}'
@@ -99,7 +102,7 @@ def install(bot, main_menu, clear_state):
   kb=ReplyKeyboardMarkup(resize_keyboard=True); [kb.row(KeyboardButton(x)) for x in buttons]; kb.row(KeyboardButton(BACK)); bot.send_message(m.chat.id,t,reply_markup=kb)
  def choose(m,s):
   with db() as con: names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
-  s['step']='client'; say(m,'Выберите контрагента:',[NEW]+names)
+  s['step']='client'; say(m,'Выберите контрагента:',[NEW]+([DELETE] if names else [])+names)
  def pick_tariff(m,s):
   s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
  def next_field(m,s):
@@ -124,7 +127,26 @@ def install(bot, main_menu, clear_state):
    clear_state(uid); states[uid]={}; choose(m,states[uid]);return
   s=states[uid]; step=s['step']
   try:
-   if step=='client':
+   if step=='delete_client':
+    if text==DELETE_NO:
+     choose(m,s);return
+    with db() as con:r=con.execute('SELECT name FROM clients WHERE name=?',(text,)).fetchone()
+    if not r:raise ValueError('Выберите контрагента из списка для удаления')
+    s['delete_name']=r[0];s['step']='delete_confirm';say(m,f'Удалить контрагента «{r[0]}» из базы? История заказов сохранится.',[DELETE_YES,DELETE_NO]);return
+   elif step=='delete_confirm':
+    if text==DELETE_NO:
+     s.pop('delete_name',None);choose(m,s);return
+    if text!=DELETE_YES:raise ValueError('Подтвердите удаление или выберите «Не удалять»')
+    name=s.pop('delete_name')
+    with db() as con: deleted=con.execute('DELETE FROM clients WHERE name=?',(name,)).rowcount
+    bot.send_message(m.chat.id,f'Контрагент «{name}» удалён.' if deleted else 'Контрагент уже отсутствует в базе.')
+    choose(m,s);return
+   elif step=='client':
+    if text==DELETE:
+     with db() as con:names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
+     if not names:
+      bot.send_message(m.chat.id,'В базе нет контрагентов.');choose(m,s);return
+     s['step']='delete_client';say(m,'Выберите контрагента для удаления:',names+[DELETE_NO]);return
     if text==NEW:
      s['step']='new'; say(m,'Пришлите реквизиты одним сообщением в свободном формате.');return
     with db() as con:r=con.execute('SELECT data FROM clients WHERE name=?',(text,)).fetchone()
