@@ -23,6 +23,16 @@ def replace(p, old, new):
    n.text=t[:max(0,start-pos)]+(new if not inserted else '')+t[max(0,end-pos):]; inserted=True
   pos=nxt
 
+def remove_black_fills(wb):
+ from openpyxl.styles import PatternFill
+ for ws in wb.worksheets:
+  for item in list(ws._cells.values()) + list(ws.row_dimensions.values()) + list(ws.column_dimensions.values()):
+   fill=item.fill
+   if fill.patternType != 'solid': continue
+   color=fill.fgColor
+   if (color.type == 'rgb' and color.rgb[-6:].upper() == '000000') or (color.type == 'indexed' and color.indexed in (0,8)):
+    item.fill=PatternFill(fill_type=None)
+
 def generate(c,o):
  from docx import Document
  from openpyxl import load_workbook
@@ -43,6 +53,7 @@ def generate(c,o):
   else:
    vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно счёту-фактуре №{sn} к договору №{n}','H5':date_ru(act)+' г.','A7':'Общество с ограниченной ответственностью «Храмцов Медиа» в лице директора Храмцова Павла Александровича, именуемое в дальнейшем «Исполнитель», и '+intro+', именуемое в дальнейшем «Заказчик», составили настоящий Акт о том, что Исполнителем были выполнены Заказчику следующие работы (оказаны услуги):','A10':'Создание рекламного материала (текст и изображение)','C10':a,'F10':a,'I10':a,'A11':'Размещение рекламных материалов: '+tariff['название']+'\n'+urls,'C11':b,'F11':b,'I11':b,'I18':b,'F19':price,'I19':price,'C21':words,'F32':c['name'],'F33':c['address'],'F34':req,'F38':c['role'],'H38':c['sign']}; name=f'Акт {an} - {n}.xlsx'; w.row_dimensions[11].height=min(400,max(w.row_dimensions[11].height or 15,15*(len(urls.splitlines())+1)))
   for k,v in vals.items():w[k]=v
+  remove_black_fills(wb)
   save(wb,name)
  return files
 
@@ -74,9 +85,10 @@ def parse_requisites(text):
  return c
 
 def valid_field(key,value):
+ value=value.strip()
  if key in ('iban','bic'):value=re.sub(r'\s+','',value).upper()
  patterns={'unp':r'\d{9}','iban':r'BY[A-Z0-9]{26}','bic':r'[A-Z0-9]{8}'}
- if not value or (key in patterns and not re.fullmatch(patterns[key],value)):raise ValueError('Проверьте поле: '+FIELDS[key])
+ if not value or (key in patterns and not re.fullmatch(patterns[key],value)):raise ValueError('Неверный формат. '+FIELDS[key]+': '+{'unp':'9 цифр, например 193412960','iban':'BY и 26 букв/цифр (28 символов всего)','bic':'8 латинских букв/цифр, например PJCBBY2X'}.get(key,'непустой текст')+'. Введите ещё раз.')
  return value
 
 def install(bot, main_menu, clear_state):
@@ -91,7 +103,13 @@ def install(bot, main_menu, clear_state):
  def pick_tariff(m,s):
   s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
  def next_field(m,s):
-  c=s['client']; missing=next((k for k in FIELDS if not c.get(k)),None)
+  c=s['client']
+  for k in FIELDS:
+   if c.get(k):
+    try:c[k]=valid_field(k,c[k])
+    except ValueError as e:
+     s['step']='missing';s['field']=k;say(m,str(e));return
+  missing=next((k for k in FIELDS if not c.get(k)),None)
   if missing:
    s['step']='missing';s['field']=missing;say(m,'Укажите: '+FIELDS[missing]);return
   s['step']='save';say(m,'Проверьте реквизиты:\n'+'\n'.join(FIELDS.get(k,{'okpo':'ОКПО','bank_address':'Адрес банка'}.get(k,k))+': '+v for k,v in c.items()),['Сохранить','Исправить'])
@@ -111,7 +129,7 @@ def install(bot, main_menu, clear_state):
      s['step']='new'; say(m,'Пришлите реквизиты одним сообщением в свободном формате.');return
     with db() as con:r=con.execute('SELECT data FROM clients WHERE name=?',(text,)).fetchone()
     if not r:raise ValueError('Выберите клиента из списка')
-    s['client']=json.loads(r[0]);pick_tariff(m,s)
+    s['client']=json.loads(r[0]);next_field(m,s)
    elif step=='new':
     c=parse_requisites(text)
     if not c:raise ValueError('Не удалось распознать реквизиты')
@@ -133,26 +151,51 @@ def install(bot, main_menu, clear_state):
     if t['цена_пост_stories']:opts[f'Пост + Stories — {t["цена_пост_stories"]} BYN']='цена_пост_stories'
     if text not in opts:raise ValueError('Выберите формат')
     s['mode']=opts[text];s['step']='number';say(m,'Введите номер договора')
+   elif step=='duplicate':
+    if text=='Другой номер':
+     s.pop('replace_order',None);s['step']='number';say(m,'Введите другой номер договора, например 411');return
+    if text!='Обновить документы':raise ValueError('Выберите «Обновить документы» или «Другой номер».')
+    s['replace_order']=True;s['step']='date';say(m,'Дата договора (ДД.ММ.ГГГГ):',['Сегодня'])
    elif step in ('number','invoice','actnum'):
-    if not re.fullmatch(r'\d{1,12}',text):raise ValueError('Введите номер цифрами')
+    if not re.fullmatch(r'[0-9]{1,12}',text) or int(text)==0:raise ValueError('Введите номер цифрами, от 1 до 12 цифр, например 411 или 01. Повторите ввод.')
     s[step]=text
-    if step=='number':s['step']='date';say(m,'Дата договора (ДД.ММ.ГГГГ):',['Сегодня'])
+    if step=='number':
+     s.pop('replace_order',None)
+     with db() as con: existing=con.execute('SELECT data FROM orders WHERE number=?',(text,)).fetchone()
+     if existing:
+      old=json.loads(existing[0]);old_name=old.get('client',{}).get('name','неизвестен');s['step']='duplicate';say(m,f'Договор №{text} уже есть в базе. Контрагент: {old_name}. Обновить запись или выбрать другой номер?',['Обновить документы','Другой номер']);return
+     s['step']='date';say(m,'Дата договора (ДД.ММ.ГГГГ):',['Сегодня'])
     elif step=='invoice':s['step']='actnum';say(m,'Номер акта:',['01'])
     else:
      s['step']='confirm';t=tariffs()[s['tariff']];say(m,f"{s['client']['name']}\n{t['название']} — {t[s['mode']]} BYN\nДоговор №{s['number']} от {s['date']}\nСчёт №{s['invoice']} от {s['date']}\nАкт №{s['actnum']} от {s['act']}",['Создать документы'])
    elif step in ('date','act'):
     if text=='Сегодня' and step=='date':d=datetime.now(ZoneInfo('Europe/Minsk'))
     elif text=='Следующий день' and step=='act':d=datetime.strptime(s['date'],'%d.%m.%Y')+timedelta(days=1)
-    else:d=datetime.strptime(text,'%d.%m.%Y')
-    if step=='act' and d<datetime.strptime(s['date'],'%d.%m.%Y'):raise ValueError('Дата акта раньше договора')
+    else:
+     try:
+      if not re.fullmatch(r'[0-9]{2}\.[0-9]{2}\.[0-9]{4}',text):raise ValueError()
+      d=datetime.strptime(text,'%d.%m.%Y')
+     except ValueError:
+      say(m,'Неверная дата. Введите существующую дату в формате ДД.ММ.ГГГГ, например 06.12.2026.', ['Сегодня'] if step=='date' else ['Следующий день']);return
+    if step=='act' and d<datetime.strptime(s['date'],'%d.%m.%Y'):raise ValueError('Дата акта не может быть раньше договора. Введите дату повторно в формате ДД.ММ.ГГГГ или выберите «Следующий день».')
     s[step]=d.strftime('%d.%m.%Y')
     if step=='date':s['step']='act';say(m,'Дата акта:',['Следующий день'])
     else:s['step']='invoice';say(m,'Номер счёта:',['01'])
    elif step=='confirm':
     if text!='Создать документы':raise ValueError('Подтвердите создание')
     files=generate(s['client'],s)
-    with db() as con:con.execute('INSERT INTO orders VALUES (?,?)',(s['number'],json.dumps(s,ensure_ascii=False)))
+    try:
+     with db() as con:
+      payload=(s['number'],json.dumps(s,ensure_ascii=False))
+      if s.get('replace_order'):
+       con.execute('INSERT INTO orders VALUES (?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data',payload)
+      else:con.execute('INSERT INTO orders VALUES (?,?)',payload)
+    except sqlite3.IntegrityError:
+     s['step']='number';say(m,'Этот номер уже появился в базе. Введите номер повторно для выбора обновления или другого номера.');return
     states.pop(uid,None);clear_state(uid)
     for f in files:bot.send_document(m.chat.id,f)
     bot.send_message(m.chat.id,'Документы готовы.',reply_markup=main_menu())
+  except ValueError as e:
+   if step=='confirm':bot.send_message(m.chat.id,'Не удалось создать документы: '+str(e))
+   else:bot.send_message(m.chat.id,str(e)+'\nПовторите ввод.')
   except Exception as e:bot.send_message(m.chat.id,'Не удалось выполнить действие: '+str(e))
