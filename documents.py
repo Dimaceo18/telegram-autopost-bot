@@ -6,6 +6,7 @@ BASE=Path(__file__).resolve().parent
 BTN='📑 Документы'
 BACK='↩️ Главное меню'
 NEW='➕ Новый контрагент'
+UPDATE='🔄 Обновить старые документы'
 DELETE='🗑 Удалить контрагента'
 DELETE_YES='Да, удалить'
 DELETE_NO='Не удалять'
@@ -36,6 +37,10 @@ def remove_black_fills(wb):
    if (color.type == 'rgb' and color.rgb[-6:].upper() == '000000') or (color.type == 'indexed' and color.indexed in (0,8)):
     item.fill=PatternFill(fill_type=None)
 
+def set_social_network_total(w, kind, tariff_code):
+ networks = {'premium': '"Instagram" , "Вконтакте", "Телеграм".', 'solo_tg': '"Телеграм"'}.get(tariff_code, '"Instagram"')
+ w['C32' if kind == 'schet' else 'A18'] = 'Всего за размещение рекламных объявлений в сообществах соц. cетей: ' + networks
+
 def generate(c,o):
  from docx import Document
  from openpyxl import load_workbook
@@ -56,9 +61,43 @@ def generate(c,o):
   else:
    vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно счёту-фактуре №{sn} к договору №{n}','H5':date_ru(act)+' г.','A7':'Общество с ограниченной ответственностью «Храмцов Медиа» в лице директора Храмцова Павла Александровича, именуемое в дальнейшем «Исполнитель», и '+intro+', именуемое в дальнейшем «Заказчик», составили настоящий Акт о том, что Исполнителем были выполнены Заказчику следующие работы (оказаны услуги):','A10':'Создание рекламного материала (текст и изображение)','C10':a,'F10':a,'I10':a,'A11':'Размещение рекламных материалов: '+tariff['название']+'\n'+urls,'C11':b,'F11':b,'I11':b,'I18':b,'F19':price,'I19':price,'C21':words,'F32':c['name'],'F33':c['address'],'F34':req,'F38':c['role'],'H38':c['sign']}; name=f'Акт {an} - {n}.xlsx'; w.row_dimensions[11].height=min(400,max(w.row_dimensions[11].height or 15,15*(len(urls.splitlines())+1)))
   for k,v in vals.items():w[k]=v
+  set_social_network_total(w,kind,o['tariff'])
   remove_black_fills(wb)
   save(wb,name)
  return files
+
+def old_workbook(data):
+ from openpyxl import load_workbook
+ wb=load_workbook(io.BytesIO(data)); w=wb.active
+ for kind,head,ref,client in [('schet','F3','F3','D12'),('akt','A2','A4','F32')]:
+  title=str(w[head].value or ''); reference=str(w[ref].value or '')
+  if not re.search('сч[её]т-фактур' if kind=='schet' else 'акт выполненных',title,re.I):continue
+  n=re.search(r'договору\s*№\s*(\d+)',reference,re.I)
+  if not n or not w[client].value:raise ValueError('Не найден номер договора или заказчик в файле.')
+  return kind,n.group(1),str(w[client].value)
+ raise ValueError('Не распознан шаблон счёта или акта. Пришлите Excel-файл вашего обычного формата.')
+
+def update_workbook(data,kind,s):
+ from openpyxl import load_workbook
+ from num2words import num2words
+ wb=load_workbook(io.BytesIO(data));w=wb.active
+ t=tariffs();tariff=t[s['tariff']];price=tariff[s['mode']];split=t['разбивка_сумм'][str(price)];a,b=split['разработка'],split['размещение'];assert a+b==price
+ urls='\n'.join(p['url']+(' + Stories' if s['mode']=='цена_пост_stories' and 'instagram' in p['url'] else '') for p in tariff['площадки']);words=num2words(price,lang='ru')+' белорусских рублей';n=s['number'];sn=s['invoice'];an=s.get('actnum','01')
+ if kind=='schet':
+  vals={'F3':f'Счет-фактура №{sn} согласно договору №{n}','F5':date_ru(datetime.strptime(s['date'],'%d.%m.%Y'))+' года','C20':'Размещение рекламных объявлений: '+tariff['название'],'C21':urls,'E19':1,'F19':a,'G19':a,'E21':1,'F21':b,'G21':b,'E33':2,'F33':price,'C34':'К оплате (без НДС): '+words}
+  rows=range(22,32);cols='CDEFG';r=21;name=f'Счёт {sn} - {n}.xlsx'
+ else:
+  vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно счёту-фактуре №{sn} к договору №{n}','H5':date_ru(datetime.strptime(s['act'],'%d.%m.%Y'))+' г.','A11':'Размещение рекламных материалов: '+tariff['название']+'\n'+urls,'C10':a,'D10':1,'F10':a,'I10':a,'C11':b,'D11':1,'F11':b,'I11':b,'I18':b,'F19':price,'I19':price,'C21':words}
+  rows=range(12,18);cols='ACDEFGHI';r=11;name=f'Акт {an} - {n}.xlsx'
+ from openpyxl.cell.cell import MergedCell
+ for row in rows:
+  for col in cols:
+   cell=w[f'{col}{row}']
+   if not isinstance(cell,MergedCell):cell.value=None
+ for k,v in vals.items():w[k]=v
+ w.row_dimensions[r].height=min(400,max(w.row_dimensions[r].height or 15,15*(len(urls.splitlines())+1)))
+ set_social_network_total(w,kind,s['tariff'])
+ remove_black_fills(wb);f=io.BytesIO();wb.save(f);f.seek(0);f.name=name;return f
 
 FIELDS={'name':'Краткое название','full':'Полное юридическое название','address':'Юридический адрес','unp':'УНП','iban':'Расчётный счёт','bank':'Банк','bic':'БИК','role':'Должность подписанта (именительный падеж)','sign':'Фамилия И.О. подписанта','sign_clause':'Фраза после «в лице» (например: директора Иванова И.И., действующего на основании Устава)'}
 def parse_requisites(text):
@@ -102,7 +141,7 @@ def install(bot, main_menu, clear_state):
   kb=ReplyKeyboardMarkup(resize_keyboard=True); [kb.row(KeyboardButton(x)) for x in buttons]; kb.row(KeyboardButton(BACK)); bot.send_message(m.chat.id,t,reply_markup=kb)
  def choose(m,s):
   with db() as con: names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
-  s['step']='client'; say(m,'Выберите контрагента:',[NEW]+([DELETE] if names else [])+names)
+  s['step']='client'; say(m,'Выберите контрагента:',[NEW,UPDATE]+([DELETE] if names else [])+names)
  def pick_tariff(m,s):
   s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
  def next_field(m,s):
@@ -116,6 +155,17 @@ def install(bot, main_menu, clear_state):
   if missing:
    s['step']='missing';s['field']=missing;say(m,'Укажите: '+FIELDS[missing]);return
   s['step']='save';say(m,'Проверьте реквизиты:\n'+'\n'.join(FIELDS.get(k,{'okpo':'ОКПО','bank_address':'Адрес банка'}.get(k,k))+': '+v for k,v in c.items()),['Сохранить','Исправить'])
+ @bot.message_handler(content_types=['document'],func=lambda m: allowed(m) and (m.from_user.id in states) and states[m.from_user.id].get('step')=='upload_old')
+ def upload_old(m):
+  s=states[m.from_user.id]
+  try:
+   if not (m.document.file_name or '').lower().endswith('.xlsx'):raise ValueError('Пришлите файл .xlsx.')
+   if (m.document.file_size or 0)>10*1024*1024:raise ValueError('Файл должен быть не больше 10 МБ.')
+   data=bot.download_file(bot.get_file(m.document.file_id).file_path);kind,n,client=old_workbook(data)
+   if s.get('old_files') and (s['number']!=n or s['old_client'].casefold()!=client.casefold()):raise ValueError('Номер договора или заказчик не совпадает с первым файлом.')
+   s.setdefault('old_files',{})[kind]=data;s['number']=n;s['old_client']=client
+   say(m,f'Получен {"счёт" if kind=="schet" else "акт"}. Заказчик: {client}, договор №{n}. Пришлите второй файл или нажмите «Продолжить».',['Продолжить'])
+  except Exception as e:say(m,'Не удалось принять файл: '+str(e),['Продолжить'] if s.get('old_files') else [])
  def match(m):return m.text in (BTN,'/documents') or (m.from_user.id in states and allowed(m) and not getattr(m,'forward_origin',None) and not getattr(m,'forward_from_chat',None))
  @bot.message_handler(content_types=['text'],func=match)
  def handle(m):
@@ -127,7 +177,33 @@ def install(bot, main_menu, clear_state):
    clear_state(uid); states[uid]={}; choose(m,states[uid]);return
   s=states[uid]; step=s['step']
   try:
-   if step=='delete_client':
+   if step=='upload_old':
+    if text!='Продолжить' or not s.get('old_files'):raise ValueError('Пришлите Excel-файл или нажмите «Продолжить» после загрузки.')
+    pick_tariff(m,s)
+   elif step=='old_date':
+    try:
+     if text=='Сегодня':d=datetime.now(ZoneInfo('Europe/Minsk'))
+     elif text=='Следующий день' and s.get('date'):d=datetime.strptime(s['date'],'%d.%m.%Y')+timedelta(days=1)
+     else:
+      if not re.fullmatch(r'[0-9]{2}\.[0-9]{2}\.[0-9]{4}',text):raise ValueError()
+      d=datetime.strptime(text,'%d.%m.%Y')
+    except ValueError:raise ValueError('Введите дату в формате ДД.ММ.ГГГГ, например 06.12.2026.')
+    key=s['old_date_key'];s[key]=d.strftime('%d.%m.%Y')
+    if key=='date' and 'akt' in s['old_files']:
+     s['old_date_key']='act';say(m,'Дата акта:',['Сегодня','Следующий день']);return
+    s['step']='old_invoice';say(m,'Новый номер счёта:',['01'])
+   elif step in ('old_invoice','old_actnum'):
+    if not re.fullmatch(r'[0-9]{1,12}',text) or int(text)==0:raise ValueError('Введите номер цифрами, например 02.')
+    s['invoice' if step=='old_invoice' else 'actnum']=text
+    if step=='old_invoice' and 'akt' in s['old_files']:
+     s['step']='old_actnum';say(m,'Новый номер акта:',['01']);return
+    s['step']='old_confirm';say(m,f"{s['old_client']}\nДоговор №{s['number']}\n{tariffs()[s['tariff']]['название']} — {tariffs()[s['tariff']][s['mode']]} BYN\nСчёт №{s['invoice']} {s.get('date','')}\nАкт №{s.get('actnum','—')} {s.get('act','')}",['Обновить файлы'])
+   elif step=='old_confirm':
+    if text!='Обновить файлы':raise ValueError('Нажмите «Обновить файлы».')
+    files=[update_workbook(data,kind,s) for kind,data in s['old_files'].items()]
+    for f in files:bot.send_document(m.chat.id,f)
+    states.pop(uid,None);clear_state(uid);bot.send_message(m.chat.id,'Документы обновлены.',reply_markup=main_menu())
+   elif step=='delete_client':
     if text==DELETE_NO:
      choose(m,s);return
     with db() as con:r=con.execute('SELECT name FROM clients WHERE name=?',(text,)).fetchone()
@@ -142,6 +218,8 @@ def install(bot, main_menu, clear_state):
     bot.send_message(m.chat.id,f'Контрагент «{name}» удалён.' if deleted else 'Контрагент уже отсутствует в базе.')
     choose(m,s);return
    elif step=='client':
+    if text==UPDATE:
+     s.clear();s['step']='upload_old';say(m,'Пришлите старый счёт или акт в формате .xlsx. Можно оба файла по очереди.');return
     if text==DELETE:
      with db() as con:names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
      if not names:
@@ -172,7 +250,10 @@ def install(bot, main_menu, clear_state):
     t=tariffs()[s['tariff']]; opts={f'Пост — {t["цена_пост"]} BYN':'цена_пост'}
     if t['цена_пост_stories']:opts[f'Пост + Stories — {t["цена_пост_stories"]} BYN']='цена_пост_stories'
     if text not in opts:raise ValueError('Выберите формат')
-    s['mode']=opts[text];s['step']='number';say(m,'Введите номер договора')
+    s['mode']=opts[text]
+    if s.get('old_files'):
+     s['step']='old_date';s['old_date_key']='date' if 'schet' in s['old_files'] else 'act';say(m,'Новая дата счёта:' if s['old_date_key']=='date' else 'Новая дата акта:',['Сегодня']);return
+    s['step']='number';say(m,'Введите номер договора')
    elif step=='duplicate':
     if text=='Другой номер':
      s.pop('replace_order',None);s['step']='number';say(m,'Введите другой номер договора, например 411');return
