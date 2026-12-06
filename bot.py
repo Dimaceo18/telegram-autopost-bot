@@ -4592,7 +4592,7 @@ def _media_watermark_layer(w, h, kind, raised=False):
     elif kind in ("mn", "chp"):
         draw = ImageDraw.Draw(layer)
         text, font_path = ("MINSK NEWS", FONT_MONTSERRAT_BLACK) if kind == "mn" else ("ЧП Минск", FONT_CHP)
-        size = max(1, round(max(8, min(100, int(w*.085))) / 5)) if kind == "mn" else max(30, min(120, int(w*.10)))
+        size = (4 * max(1, round(max(8, min(100, int(w*.085))) / 5))) if kind == "mn" else max(30, min(120, int(w*.10)))
         font = load_font(font_path, size)
         box = draw.textbbox((0,0), text, font=font)
         while box[2]-box[0] > w*.96 and size > 8:
