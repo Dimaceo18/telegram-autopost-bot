@@ -1724,33 +1724,14 @@ def enhance_image_simple(image_bytes: bytes) -> BytesIO:
 # WATERMARK FUNCTIONS
 # =========================
 def apply_watermark_mn(photo_bytes: bytes) -> BytesIO:
-    try:
-        img = Image.open(BytesIO(photo_bytes)).convert("RGBA")
-        img_width, img_height = img.size
-        watermark = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(watermark)
-        font_size = int(img_width * 0.10)
-        font_size = max(30, min(120, font_size))
-        try:
-            font = load_font(FONT_MN, font_size)
-        except:
-            font = ImageFont.load_default()
-        watermark_text = "MINSK NEWS"
-        bbox = draw.textbbox((0, 0), watermark_text, font=font)
-        text_width_val = bbox[2] - bbox[0]
-        text_height = bbox[3] - bbox[1]
-        x = (img_width - text_width_val) // 2
-        y = (img_height - text_height) // 2
-        draw.text((x, y), watermark_text, font=font, fill=(255, 255, 255, 64))
-        result = Image.alpha_composite(img, watermark)
-        result = result.convert("RGB")
-        output = BytesIO()
-        result.save(output, format="JPEG", quality=95, optimize=True)
-        output.seek(0)
-        return output
-    except Exception as e:
-        logger.error(f"Error applying MN watermark: {e}")
-        raise
+    with Image.open(BytesIO(photo_bytes)) as source:
+        img = source.convert("RGBA")
+    result = Image.alpha_composite(img, _media_watermark_layer(*img.size, "mn")).convert("RGB")
+    output = BytesIO()
+    result.save(output, format="JPEG", quality=95, optimize=True)
+    output.seek(0)
+    return output
+
 
 def apply_watermark_chp(photo_bytes: bytes) -> BytesIO:
     try:
@@ -1810,49 +1791,13 @@ def apply_watermark_probnym(photo_bytes: bytes) -> BytesIO:
         return BytesIO(photo_bytes)
 
 def apply_watermark_logo_mn(photo_bytes: bytes) -> BytesIO:
-    """Наносит логотип MN в правом верхнем углу с прозрачностью 15% и размером 40% от ширины фото"""
-    try:
-        img = Image.open(BytesIO(photo_bytes)).convert("RGBA")
-        img_width, img_height = img.size
-        
-        logo_path = "logomn.png"
-        if not os.path.exists(logo_path):
-            logger.error(f"❌ Файл логотипа {logo_path} не найден!")
-            raise FileNotFoundError(f"Логотип {logo_path} не найден")
-        
-        logo = Image.open(logo_path).convert("RGBA")
-        
-        logo_size = int(img_width * 0.40)
-        logo_width, logo_height = logo.size
-        
-        if logo_width > logo_height:
-            new_width = logo_size
-            new_height = int(logo_height * (logo_size / logo_width))
-        else:
-            new_height = logo_size
-            new_width = int(logo_width * (logo_size / logo_height))
-        
-        logo = logo.resize((new_width, new_height), Image.Resampling.LANCZOS)
-        
-        alpha = logo.split()[3]
-        alpha = alpha.point(lambda p: int(p * 0.15))
-        logo.putalpha(alpha)
-        
-        margin = 20
-        x = img_width - new_width - margin
-        y = margin
-        
-        img.paste(logo, (x, y), logo)
-        img = img.convert("RGB")
-        
-        output = BytesIO()
-        img.save(output, format="PNG", quality=95, optimize=True)
-        output.seek(0)
-        return output
-        
-    except Exception as e:
-        logger.error(f"Error applying logo watermark: {e}")
-        raise
+    with Image.open(BytesIO(photo_bytes)) as source:
+        img = source.convert("RGBA")
+    result = Image.alpha_composite(img, _media_watermark_layer(*img.size, "logo_mn")).convert("RGB")
+    output = BytesIO()
+    result.save(output, format="PNG", quality=95, optimize=True)
+    output.seek(0)
+    return output
 
 
 # =========================
@@ -2018,14 +1963,84 @@ SHORT_NEWS_PROMPT = """📋 ПРОМТ ДЛЯ ГЕНЕРАЦИИ ГОРОДСК�
 
 Верни только готовую новость. Не добавляй факты, которых нет в исходном тексте. Первая строка — заголовок, далее пустая строка и абзацы. Не добавляй служебных подписей."""
 
-async def process_short_news(text: str) -> str:
+SHORTEN_NEWS_PROMPT = """Ты редактор городского Telegram-канала. Сократи уже адаптированную новость примерно на 20–30%. Убери повторы и второстепенные подробности, сохрани главную суть, важные цифры, даты, предупреждения и факты без изменений. Не добавляй новых фактов. Сохрани тематический эмодзи в начале заголовка, городской стиль и 1–2 коротких абзаца. Верни только готовую новость: заголовок первой строкой, затем пустая строка и текст. Если сокращать без потери важных фактов уже невозможно, сохрани текст."""
+
+
+# Independent snapshots keep older news buttons linked to their own media.
+_short_news_jobs = {}
+_short_news_lock = threading.Lock()
+
+def short_news_kb(token):
+    kb = InlineKeyboardMarkup(row_width=1)
+    for label, action in (("✂️ Сделать короче", "shorten"), ("📰 Водяной знак MINSK NEWS", "mn"),
+                          ("🚨 Водяной знак ЧП Минск", "chp"), ("🖼️ ЛОГО MN", "logo_mn"),
+                          ("➖ Без водяного знака", "none")):
+        kb.add(InlineKeyboardButton(label, callback_data=f"shortnews:{token}:{action}"))
+    return kb
+
+def _short_news_media(st):
+    group = st.get("media_group") or {}
+    if group.get("ordered"):
+        return list(group["ordered"])
+    photos = st.get("album_photos") or group.get("photos") or ([st["photo_bytes"]] if st.get("photo_bytes") else [])
+    videos = st.get("album_videos") or group.get("videos") or ([st["video_file_id"]] if st.get("video_file_id") else [])
+    return [("photo", p) for p in photos] + [("video", v.get("file_id") if isinstance(v, dict) else v) for v in videos]
+
+def _short_news_send(chat_id, uid, result, originals, watermark=None, prepared=None):
+    import uuid
+    # Always process originals, never the previously watermarked result.
+    if prepared is None:
+        prepared = []
+        for kind, value in originals:
+            if not watermark:
+                prepared.append((kind, value))
+            elif kind == "photo":
+                raw = tg_file_bytes(value) if isinstance(value, str) else value
+                fn = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark]
+                prepared.append((kind, fn(raw).getvalue()))
+            else:
+                raw = tg_file_bytes(value)
+                # No silent truncation of longer videos.
+                prepared.append((kind, _crop_video_bytes(raw, None, None, watermark, raised=False, duration_limit=None).getvalue()))
+    token = uuid.uuid4().hex[:16]
+    plain = html.unescape(re.sub(r"</?b>", "", result))
+    caption = result if len(plain.encode("utf-16-le")) // 2 <= 1024 else None
+    delivered = []
+    def payload(value, kind):
+        if isinstance(value, str):
+            return value
+        f = BytesIO(value)
+        f.name = "news.jpg" if kind == "photo" else "news.mp4"
+        return f
+    for start in range(0, len(prepared), 10):
+        batch = prepared[start:start+10]
+        if len(batch) == 1:
+            kind, value = batch[0]
+            fn = bot.send_photo if kind == "photo" else bot.send_video
+            msg = fn(chat_id, payload(value, kind), caption=caption if start == 0 else None, parse_mode="HTML", timeout=120)
+            if not msg:
+                raise RuntimeError("Telegram не принял медиа")
+            messages = [msg]
+        else:
+            items = [(InputMediaPhoto if kind == "photo" else InputMediaVideo)(payload(value, kind), caption=caption if start == 0 and i == 0 else None, parse_mode="HTML") for i, (kind, value) in enumerate(batch)]
+            messages = bot.send_media_group(chat_id, items, timeout=120)
+        for (kind, value), msg in zip(batch, messages):
+            delivered.append((kind, msg.photo[-1].file_id if kind == "photo" else msg.video.file_id))
+    with _short_news_lock:
+        _short_news_jobs[token] = (uid, chat_id, result, originals, watermark, delivered)
+        while len(_short_news_jobs) > 40:
+            _short_news_jobs.pop(next(iter(_short_news_jobs)))
+    send_message_with_retry(chat_id, result if not prepared or caption is None else "Что сделать с готовой новостью?", parse_mode="HTML", reply_markup=short_news_kb(token))
+
+
+async def process_short_news(text: str, shorten: bool = False) -> str:
     if not DEEPSEEK_API_KEY:
         raise RuntimeError("API ключ DeepSeek не настроен.")
     async with httpx.AsyncClient(timeout=60.0) as client:
         response = await client.post(DEEPSEEK_API_URL,
             headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
             json={"model": "deepseek-chat", "messages": [
-                {"role": "system", "content": SHORT_NEWS_PROMPT},
+                {"role": "system", "content": SHORTEN_NEWS_PROMPT if shorten else SHORT_NEWS_PROMPT},
                 {"role": "user", "content": text}], "temperature": 0.3, "max_tokens": 1200})
         if response.status_code != 200:
             raise RuntimeError(f"Ошибка API DeepSeek: {response.status_code}")
@@ -2900,6 +2915,7 @@ def process_album_with_media(uid: int, media_group_id: str, chat_id: int, is_rep
         _album_timers.pop(media_group_id, None)
     if album_data is None:
         return
+    ordered = [(mid, "photo", data) for mid, data in album_data.get("photos", [])] + [(mid, "video", data.get("file_id")) for mid, data in album_data.get("videos", [])]
     album_data["photos"] = [data for _, data in sorted(album_data.get("photos", []))]
     album_data["videos"] = [data for _, data in sorted(album_data.get("videos", []))]
     logger.info("ALBUM: finalized id=%s received=%s photos=%s videos=%s failures=%s", media_group_id,
@@ -2926,7 +2942,7 @@ def process_album_with_media(uid: int, media_group_id: str, chat_id: int, is_rep
         st["original_text"] = caption
         st["original_text_for_ai"] = caption
     
-    st["media_group"] = {"photos": photos, "videos": videos}
+    st["media_group"] = {"photos": photos, "videos": videos, "ordered": [(kind, data) for _, kind, data in sorted(ordered)]}
     
     if photos:
         st["photo_bytes"] = photos[0]
@@ -4559,7 +4575,7 @@ def crop_watermark_kb():
 
 
 def _media_watermark_layer(w, h, kind, raised=False):
-    # MN uses the same centered watermark in crop and standalone modes.
+    # MN uses the same lower-centered watermark in all modes.
     if kind == "mn":
         raised = False
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -4569,14 +4585,14 @@ def _media_watermark_layer(w, h, kind, raised=False):
         size = max(1, int(w * .40))
         scale = size / max(logo.size)
         logo = logo.resize((max(1, round(logo.width * scale)), max(1, round(logo.height * scale))), Image.Resampling.LANCZOS)
-        logo.putalpha(logo.getchannel("A").point(lambda p: int(p * .15)))
-        x = (w-logo.width)//2 if raised else max(0, w-logo.width-20)
-        y = int(h*.30-logo.height/2) if raised else 20
+        logo.putalpha(logo.getchannel("A").point(lambda p: int(p * .22)))
+        x = (w-logo.width)//2
+        y = min(max(0, h-logo.height), max(0, round(h*.55-logo.height/2)))
         layer.alpha_composite(logo, (x, max(0,y)))
     elif kind in ("mn", "chp"):
         draw = ImageDraw.Draw(layer)
-        text, font_path = ("MINSK NEWS", FONT_MN) if kind == "mn" else ("ЧП Минск", FONT_CHP)
-        size = max(30, min(120, int(w*.10)))
+        text, font_path = ("MINSK NEWS", FONT_MONTSERRAT_BLACK) if kind == "mn" else ("ЧП Минск", FONT_CHP)
+        size = max(8, min(100, int(w*.085))) if kind == "mn" else max(30, min(120, int(w*.10)))
         font = load_font(font_path, size)
         box = draw.textbbox((0,0), text, font=font)
         while box[2]-box[0] > w*.96 and size > 8:
@@ -4584,7 +4600,7 @@ def _media_watermark_layer(w, h, kind, raised=False):
             font = load_font(font_path, size)
             box = draw.textbbox((0,0), text, font=font)
         x = (w-(box[2]-box[0]))//2-box[0]
-        y = int(h*(.30 if raised else .50)-(box[3]-box[1])/2)-box[1]
+        y = int(h*(.75 if kind == "mn" else (.30 if raised else .50))-(box[3]-box[1])/2)-box[1]
         draw.text((x,y), text, font=font, fill=(255,255,255,64))
     return layer
 
@@ -4603,7 +4619,7 @@ def _crop_photo_bytes(data, w, h, watermark=None):
         return out
 
 
-def _crop_video_bytes(data, w, h, watermark=None, raised=True):
+def _crop_video_bytes(data, w, h, watermark=None, raised=True, duration_limit=120):
     with tempfile.TemporaryDirectory(prefix="crop_media_") as tmp:
         source, target, overlay = [os.path.join(tmp,n) for n in ("input.mp4", "cropped.mp4", "watermark.png")]
         with open(source,"wb") as f:
@@ -4629,7 +4645,7 @@ def _crop_video_bytes(data, w, h, watermark=None, raised=True):
                 cmd += ["-i",overlay,"-filter_complex_threads","1","-filter_complex",f"[0:v]{vf}[base];[base]format=rgb24[bg];[1:v]format=rgba[wm];[bg][wm]overlay=0:0:format=rgb:alpha=straight:repeatlast=1[v]","-map","[v]"]
             else:
                 cmd += ["-vf",vf,"-map","0:v:0"]
-            cmd += ["-map","0:a?","-t","120","-c:v","libx264","-threads","2","-preset","veryfast","-b:v",rate,"-maxrate",rate,"-bufsize","2500k","-pix_fmt","yuv420p","-c:a","aac","-b:a","80k","-movflags","+faststart",target]
+            cmd += ["-map","0:a?"] + (["-t",str(duration_limit)] if duration_limit is not None else []) + ["-c:v","libx264","-threads","2","-preset","veryfast","-b:v",rate,"-maxrate",rate,"-bufsize","2500k","-pix_fmt","yuv420p","-c:a","aac","-b:a","80k","-movflags","+faststart",target]
             try:
                 subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=300)
             except subprocess.CalledProcessError as exc:
@@ -4741,6 +4757,41 @@ def on_crop_watermark(c):
     send_message_with_retry(c.message.chat.id, "⏳ Обрабатываю фото и видео…")
     threading.Thread(target=_run_crop, args=(uid,c.message.chat.id,job_state["crop_format"],None if choice == "none" else choice,job_state),daemon=True).start()
 
+@bot.callback_query_handler(func=lambda c: c.data.startswith("shortnews:"))
+def on_short_news_shorten(c):
+    safe_answer_callback_query(c.id)
+    chat_id = c.message.chat.id
+    parts = c.data.split(":")
+    with _short_news_lock:
+        job = _short_news_jobs.get(parts[1]) if len(parts) == 3 else None
+    if not job or job[:2] != (c.from_user.id, chat_id):
+        send_message_with_retry(chat_id, "Новость больше не сохранена. Перешлите исходный пост заново.")
+        return
+    uid, _, result, originals, watermark, delivered = job
+    action = parts[2]
+    if action not in ("shorten", "mn", "chp", "logo_mn", "none"):
+        return
+    processing = send_message_with_retry(chat_id, "⏳ Обрабатываю новость…")
+    try:
+        if action == "shorten":
+            current = html.unescape(re.sub(r"</?b>", "", result))
+            new = asyncio.run(process_short_news(current, shorten=True))
+            if len(html.unescape(re.sub(r"</?b>", "", new))) >= len(current):
+                send_message_with_retry(chat_id, "Новость уже короткая. Не удалось сократить её без потери важных деталей.")
+                return
+            _short_news_send(chat_id, uid, new, originals, watermark, delivered)
+        elif action == "none" and not watermark:
+            send_message_with_retry(chat_id, "✅ Пост выше готов без водяного знака.")
+        else:
+            _short_news_send(chat_id, uid, result, originals, None if action == "none" else action)
+    except Exception as exc:
+        logger.exception("Short news media error")
+        send_message_with_retry(chat_id, "❌ Не удалось обработать все медиа: " + str(exc)[:300])
+    finally:
+        if processing:
+            safe_delete_message(chat_id, processing.message_id)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("repost:"))
 def on_repost_action(c):
     uid = c.from_user.id
@@ -4757,7 +4808,7 @@ def on_repost_action(c):
         processing = bot.send_message(chat_id, "⏳ Готовлю короткую новость…")
         try:
             result = asyncio.run(process_short_news(original_text))
-            send_message_with_retry(chat_id, result, parse_mode="HTML")
+            _short_news_send(chat_id, uid, result, _short_news_media(st))
         except Exception as exc:
             logger.error("Short news error: %s", type(exc).__name__)
             message = str(exc) if isinstance(exc, RuntimeError) else "Не удалось получить ответ DeepSeek. Попробуйте ещё раз."
