@@ -221,18 +221,16 @@ def main_menu_kb():
     return kb
 
 def repost_action_kb():
-    kb = InlineKeyboardMarkup(row_width=2)
-    kb.add(
-        InlineKeyboardButton("📝 Оформить пост", callback_data="repost:design"),
-        InlineKeyboardButton("🤖 Обработать через ИИ", callback_data="repost:ai"),
-        InlineKeyboardButton("📱 Пост для ТГ (500 симв.)", callback_data="repost:tg"),
-        InlineKeyboardButton("📱 Пост для Тредс (400 симв.)", callback_data="repost:threads"),
-        InlineKeyboardButton("💧 Нанести водяной знак", callback_data="repost:watermark"),
-        InlineKeyboardButton("✏️ Редактировать текст", callback_data="repost:edit"),
-        InlineKeyboardButton("🎬 Сделать видео из альбома", callback_data="repost:make_album_video"),
-        InlineKeyboardButton("🖼 Сделать слайд-шоу", callback_data="repost:slideshow"),
-        InlineKeyboardButton("✂️ Обрезать", callback_data="repost:crop")
-    )
+    kb = InlineKeyboardMarkup(row_width=1)
+    for label, action in (
+        ("📝 Оформить пост", "design"),
+        ("⚡ Сделать короткую новость", "short_news"),
+        ("💧 Водяной знак", "watermark"),
+        ("🎬 Сделать видео из альбома", "make_album_video"),
+        ("🖼 Сделать слайд-шоу", "slideshow"),
+        ("✂️ Обрезать", "crop"),
+    ):
+        kb.add(InlineKeyboardButton(label, callback_data="repost:" + action))
     return kb
 
 def after_ai_kb():
@@ -1989,6 +1987,58 @@ def detect_topic_emoji_local(text: str) -> str:
             if keyword in text_lower:
                 return emoji
     return "📰"
+
+
+SHORT_NEWS_PROMPT = """📋 ПРОМТ ДЛЯ ГЕНЕРАЦИИ ГОРОДСКИХ НОВОСТЕЙ
+
+Ты — редактор городского телеграм-канала. Преобразуй исходный текст в короткую новость по следующему формату:
+
+Структура:
+1. Заголовок: «[Тематический эмодзи] [Краткая суть новости]» — эмодзи ставится в самом начале заголовка, всегда.
+2. Текст: 2–3 коротких абзаца.
+   - Первый абзац — главное: суть новости.
+   - Далее — важные детали, цифры, предупреждения (если есть).
+   - Последний абзац — дополнительный контекст или полезная информация.
+
+Правила:
+- Простой, дружелюбный, разговорный язык. Без канцелярита, без ссылок на агентства и СМИ.
+- Краткость: только суть, лишние подробности убираем.
+- Эмодзи — по теме новости (погода 🌨⚠️, транспорт 🚆🚌, события 🎉, дороги 🚧 и т.д.), умеренно: 1–2 на пост.
+- Температура с многоточием (0…+2 °С), числа и факты сохраняем точно.
+- Заголовок — в городском новостном стиле («В Минске…», «По стране…»).
+
+Пример:
+🚆 **В Минске и по стране раскупили билеты на поезда в новогодние праздники**
+
+Белорусы жалуются: билетов на поезда и мест в маршрутках на праздники почти не осталось. На популярных направлениях, включая Минск — Брест, всё разобрали ещё в середине ноября.
+
+В БЖД успокаивают: в праздники добавят более 100 дополнительных поездов (90 — в сообщении с Россией), дополнят вагоны в регулярные составы. Также появился специальный бот, который помогает «поймать» билеты — он следит за появлением мест и предлагает варианты с пересадкой.
+
+Маршруток и автобусов тоже станет больше — в частности, на Борисов, Смолевичи и Жодино введут новое расписание с меньшими интервалами 🚌
+
+Верни только готовую новость. Не добавляй факты, которых нет в исходном тексте. Первая строка — заголовок, далее пустая строка и абзацы. Не добавляй служебных подписей."""
+
+async def process_short_news(text: str) -> str:
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError("API ключ DeepSeek не настроен.")
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(DEEPSEEK_API_URL,
+            headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
+            json={"model": "deepseek-chat", "messages": [
+                {"role": "system", "content": SHORT_NEWS_PROMPT},
+                {"role": "user", "content": text}], "temperature": 0.3, "max_tokens": 1200})
+        if response.status_code != 200:
+            raise RuntimeError(f"Ошибка API DeepSeek: {response.status_code}")
+        result = response.json()["choices"][0]["message"]["content"].strip()
+    result = re.sub(r"</?b>", "", result, flags=re.I).replace("**", "")
+    lines = result.splitlines()
+    if not lines:
+        raise RuntimeError("DeepSeek вернул пустой ответ.")
+    title = re.sub(r"^#+\s*", "", lines[0]).strip()
+    body = "\n".join(lines[1:]).strip()
+    if not title or not body:
+        raise RuntimeError("DeepSeek вернул неполную новость. Попробуйте ещё раз.")
+    return f"<b>{html.escape(title)}</b>\n\n{html.escape(body)}"
 
 
 async def process_text_with_deepseek_tg(text: str) -> str:
@@ -4697,6 +4747,25 @@ def on_repost_action(c):
     action = c.data.split(":")[1]
     st = user_state.get(uid) or {}
     
+    if action == "short_news":
+        original_text = (st.get("original_text") or "").strip()
+        if not original_text:
+            safe_answer_callback_query(c.id, "Нет текста новости для обработки.")
+            return
+        safe_answer_callback_query(c.id)
+        chat_id = c.message.chat.id
+        processing = bot.send_message(chat_id, "⏳ Готовлю короткую новость…")
+        try:
+            result = asyncio.run(process_short_news(original_text))
+            send_message_with_retry(chat_id, result, parse_mode="HTML")
+        except Exception as exc:
+            logger.error("Short news error: %s", type(exc).__name__)
+            message = str(exc) if isinstance(exc, RuntimeError) else "Не удалось получить ответ DeepSeek. Попробуйте ещё раз."
+            send_message_with_retry(chat_id, "❌ " + message)
+        finally:
+            safe_delete_message(chat_id, processing.message_id)
+        return
+
     if action == "crop":
         safe_answer_callback_query(c.id)
         _start_crop(c.message.chat.id, uid)
