@@ -37,9 +37,28 @@ def remove_black_fills(wb):
    if (color.type == 'rgb' and color.rgb[-6:].upper() == '000000') or (color.type == 'indexed' and color.indexed in (0,8)):
     item.fill=PatternFill(fill_type=None)
 
+def writable_cell(ws, address):
+ from openpyxl.cell.cell import MergedCell
+ cell=ws[address]
+ if isinstance(cell,MergedCell):
+  for area in ws.merged_cells.ranges:
+   if address in area:
+    return ws.cell(area.min_row,area.min_col)
+  raise ValueError(f'Не найдена главная ячейка объединения: {address}')
+ return cell
+
+def write_values(ws, values):
+ targets={}
+ for address,value in values.items():
+  cell=writable_cell(ws,address)
+  if cell.coordinate in targets and targets[cell.coordinate]!=value:
+   raise ValueError(f'Конфликт полей шаблона в объединённой ячейке {cell.coordinate}')
+  targets[cell.coordinate]=value
+ for address,value in targets.items():ws[address].value=value
+
 def set_social_network_total(w, kind, tariff_code):
  networks = {'premium': '"Instagram" , "Вконтакте", "Телеграм".', 'solo_tg': '"Телеграм"'}.get(tariff_code, '"Instagram"')
- w['C32' if kind == 'schet' else 'A18'] = 'Всего за размещение рекламных объявлений в сообществах соц. cетей: ' + networks
+ writable_cell(w,'C32' if kind == 'schet' else 'A18').value = 'Всего за размещение рекламных объявлений в сообществах соц. cетей: ' + networks
 
 def generate(c,o):
  from docx import Document
@@ -60,7 +79,7 @@ def generate(c,o):
    vals={'F3':f'Счет-фактура №{sn} согласно договору №{n}','F5':date_ru(d)+' года','D12':c['name'],'D14':c['address'],'C15':req,'C19':'Разработка макета рекламного объявления (текста и фото)','F19':a,'G19':a,'C20':'Размещение рекламных объявлений: '+tariff['название'],'C21':urls,'E21':1,'F21':b,'G21':b,'E33':2,'F33':price,'C34':'К оплате (без НДС): '+words,'C42':c['role']+' '+c['sign']}; name=f'Счёт {sn} - {n}.xlsx'; w.row_dimensions[21].height=min(400,max(w.row_dimensions[21].height or 15,15*len(urls.splitlines())))
   else:
    vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно счёту-фактуре №{sn} к договору №{n}','H5':date_ru(act)+' г.','A7':'Общество с ограниченной ответственностью «Храмцов Медиа» в лице директора Храмцова Павла Александровича, именуемое в дальнейшем «Исполнитель», и '+intro+', именуемое в дальнейшем «Заказчик», составили настоящий Акт о том, что Исполнителем были выполнены Заказчику следующие работы (оказаны услуги):','A10':'Создание рекламного материала (текст и изображение)','C10':a,'F10':a,'I10':a,'A11':'Размещение рекламных материалов: '+tariff['название']+'\n'+urls,'C11':b,'F11':b,'I11':b,'I18':b,'F19':price,'I19':price,'C21':words,'F32':c['name'],'F33':c['address'],'F34':req,'F38':c['role'],'H38':c['sign']}; name=f'Акт {an} - {n}.xlsx'; w.row_dimensions[11].height=min(400,max(w.row_dimensions[11].height or 15,15*(len(urls.splitlines())+1)))
-  for k,v in vals.items():w[k]=v
+  write_values(w,vals)
   set_social_network_total(w,kind,o['tariff'])
   remove_black_fills(wb)
   save(wb,name)
@@ -94,7 +113,7 @@ def update_workbook(data,kind,s):
   for col in cols:
    cell=w[f'{col}{row}']
    if not isinstance(cell,MergedCell):cell.value=None
- for k,v in vals.items():w[k]=v
+ write_values(w,vals)
  w.row_dimensions[r].height=min(400,max(w.row_dimensions[r].height or 15,15*(len(urls.splitlines())+1)))
  set_social_network_total(w,kind,s['tariff'])
  remove_black_fills(wb);f=io.BytesIO();wb.save(f);f.seek(0);f.name=name;return f
