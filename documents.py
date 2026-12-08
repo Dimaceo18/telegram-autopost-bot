@@ -10,10 +10,10 @@ BLOGGERS={'Чтопочем':['https://www.instagram.com/chtopochem_minsk/'],'К
 BLOGGERS['Все сразу']=[url for urls in BLOGGERS.values() for url in urls]
 def blogger_template(kind):
  ext='docx' if kind=='dogovor' else 'xlsx'
- for stem in (kind+' - blogger',kind+'-blogger',kind+'_blogger'):
+ for stem in (kind.capitalize()+'-blogger',kind+' - blogger',kind+'-blogger',kind+'_blogger'):
   path=BASE/f'{stem}.{ext}'
   if path.is_file():return path
- raise ValueError(f'Не найден шаблон {kind} - blogger.{ext}')
+ raise ValueError(f'Не найден шаблон {kind.capitalize()}-blogger.{ext}')
 def pricing(o):
  if o.get('section')==BLOG:
   from decimal import Decimal
