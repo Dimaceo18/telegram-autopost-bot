@@ -1479,7 +1479,8 @@ def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT
 
 def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
     ensure_fonts()
-    clean_title = strip_html_tags(title_text)
+    from html import unescape
+    clean_title = unescape(strip_html_tags(title_text))
     clean_title = clean_title_for_card(clean_title)
     
     img = Image.open(BytesIO(photo_bytes)).convert("RGB")
@@ -1501,11 +1502,33 @@ def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
     from functools import lru_cache
     for size in range(int(img.height * 0.085), 0, -1):
         font = load_font(FONT_AM, size)
+        fallback = load_font(FONT_MONTSERRAT_BLACK, size)
+        # Intro Inline may omit punctuation; use a bold companion font for it.
+        punctuation = set('"“”„«»‹›%‰-–—−\\/’‘\'')
+        def runs(line):
+            parts = []
+            for ch in line:
+                f = fallback if ch in punctuation else font
+                if parts and parts[-1][1] is f:
+                    parts[-1] = (parts[-1][0] + ch, f)
+                else:
+                    parts.append((ch, f))
+            return parts
+        def mixed_bbox(line):
+            pos = 0.0
+            boxes = []
+            for part, f in runs(line):
+                box = draw.textbbox((pos, 0), part, font=f, anchor="ls")
+                boxes.append(box)
+                pos += draw.textlength(part, font=f)
+            import math
+            return (math.floor(min(x[0] for x in boxes)), math.floor(min(x[1] for x in boxes)),
+                    math.ceil(max(x[2] for x in boxes)), math.ceil(max(x[3] for x in boxes)))
         spacing = max(2, int(size * 0.18))
         @lru_cache(maxsize=None)
         def metrics(i, j):
             line = " ".join(words[i:j])
-            bb = draw.textbbox((0, 0), line, font=font)
+            bb = mixed_bbox(line)
             return line, bb, bb[2]-bb[0], bb[3]-bb[1]
         @lru_cache(maxsize=None)
         def layout(i, remaining, height_left):
@@ -1535,7 +1558,9 @@ def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
     y = text_zone_top + (text_zone_h-total_h)//2
     for ln, bb, width, lh in rows:
         x = (img.width-width)//2 - bb[0]
-        draw.text((x, y-bb[1]), ln, font=font, fill="white")
+        for part, f in runs(ln):
+            draw.text((x, y-bb[1]), part, font=f, fill="white", anchor="ls")
+            x += draw.textlength(part, font=f)
         y += lh + spacing
 
     out = BytesIO()
