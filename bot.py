@@ -1477,7 +1477,7 @@ def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT
     out.seek(0)
     return out
 
-def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
+def make_card_am(photo_bytes: bytes, title_text: str, am_lines=None) -> BytesIO:
     ensure_fonts()
     from html import unescape
     clean_title = unescape(strip_html_tags(title_text))
@@ -1547,7 +1547,8 @@ def make_card_am(photo_bytes: bytes, title_text: str) -> BytesIO:
                 if best is None or cost < best[0]:
                     best = (cost, [(line, bb, width, height)] + tail[1])
             return best
-        options = [layout(0, n, text_zone_h) for n in range(1, min(5, len(words))+1)]
+        counts = [min(am_lines, len(words))] if am_lines in (3, 4) else range(1, min(5, len(words))+1)
+        options = [layout(0, n, text_zone_h) for n in counts]
         options = [v for v in options if v is not None]
         if options:
             rows = min(options, key=lambda v: v[0])[1]
@@ -1696,7 +1697,7 @@ def make_card_fdr_post(photo_bytes: bytes, title_text: str, highlight_phrase: st
 def make_card(photo_bytes: bytes, title_text: str, template: str, body_text: str = "", highlight_phrase: str = "", 
               text_position: str = TEXT_POSITION_TOP, 
               bold_phrase: str = "", date: str = "", place: str = "", rubric: str = "",
-              highlight_word: str = "", highlight_color: tuple = None, is_yellow: bool = False) -> BytesIO:
+              highlight_word: str = "", highlight_color: tuple = None, is_yellow: bool = False, am_lines=None) -> BytesIO:
     clean_title = strip_html_tags(title_text)
     clean_title = clean_title_for_card(clean_title)
     
@@ -1709,7 +1710,7 @@ def make_card(photo_bytes: bytes, title_text: str, template: str, body_text: str
     if template == "CHP":
         return make_card_chp(photo_bytes, clean_title, text_position)
     if template == "AM":
-        return make_card_am(photo_bytes, clean_title)
+        return make_card_am(photo_bytes, clean_title, am_lines)
     if template == "AM2":
         return make_card_am2(photo_bytes, clean_title, text_position, date, place, rubric,
                             highlight_word, highlight_color, is_yellow)
@@ -3542,7 +3543,7 @@ def on_watermark_type(c):
                             place=st.get("place", ""), rubric=st.get("rubric", ""),
                             highlight_word=st.get("highlight_word", ""),
                             highlight_color=st.get("highlight_color"),
-                            is_yellow=st.get("is_yellow", False))
+                            is_yellow=st.get("is_yellow", False), am_lines=st.get("am_lines"))
             st["card_bytes"] = card.getvalue()
             st["step"] = "waiting_action"
             user_state[uid] = st
@@ -6151,7 +6152,7 @@ def render_template_video(st, watermark=None):
                         text_position=st.get("text_position", "top"), bold_phrase=st.get("bold_phrase", ""),
                         date=st.get("date", ""), place=st.get("place", ""), rubric=st.get("rubric", ""),
                         highlight_word=st.get("highlight_word", ""), highlight_color=st.get("highlight_color"),
-                        is_yellow=st.get("is_yellow", False))
+                        is_yellow=st.get("is_yellow", False), am_lines=st.get("am_lines"))
                     if watermark:
                         result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark](result.getvalue())
                     with Image.open(result) as rendered:
@@ -6248,29 +6249,23 @@ def on_tpl(c):
     
     elif tpl == "AM":
         st["text_position"] = TEXT_POSITION_TOP
+        st.pop("am_lines", None)
         user_state[uid] = st
         safe_answer_callback_query(c.id, "Шаблон АМ выбран ✅")
-        if has_photo:
+        if has_photo and st.get("title"):
+            st["step"] = "waiting_am_lines"
+            kb = InlineKeyboardMarkup()
+            kb.row(InlineKeyboardButton("3 строки", callback_data="am_lines:3"),
+                   InlineKeyboardButton("4 строки", callback_data="am_lines:4"))
+            send_message_with_retry(c.message.chat.id, "✨ Выбери количество строк заголовка АМ:", reply_markup=kb)
             safe_delete_message(c.message.chat.id, c.message.message_id)
-            if st.get("title"):
-                if has_design_video(st):
-                    video_template_preview(uid, c.message.chat.id)
-                else:
-                    try:
-                        card = make_card(st["photo_bytes"], st["title"], "AM", text_position=TEXT_POSITION_TOP)
-                        st["card_bytes"] = card.getvalue()
-                        st["step"] = "waiting_action"
-                        caption = build_caption_html(st["title"], st.get("body_raw", ""))
-                        send_photo_with_retry(c.message.chat.id, BytesIO(st["card_bytes"]), caption=caption, parse_mode="HTML", reply_markup=preview_kb())
-                    except Exception as e:
-                        logger.exception("Error creating AM card")
-                        send_message_with_retry(c.message.chat.id, f"❌ Ошибка при создании карточки: {e}", reply_markup=template_kb())
-            else:
-                st["step"] = "waiting_title"
-                send_message_with_retry(c.message.chat.id, "✏️ Теперь отправь <b>ЗАГОЛОВОК</b>:", parse_mode="HTML")
-            return
-        st["step"] = "waiting_photo"
-        send_message_with_retry(c.message.chat.id, "✨ Выбран шаблон <b>АМ</b>\n\nТеперь пришли фото или видео 📷", parse_mode="HTML")
+        elif has_photo:
+            st["step"] = "waiting_title"
+            send_message_with_retry(c.message.chat.id, "✏️ Теперь отправь <b>ЗАГОЛОВОК</b>:", parse_mode="HTML")
+        else:
+            st["step"] = "waiting_photo"
+            send_message_with_retry(c.message.chat.id, "✨ Выбран шаблон <b>АМ</b>\n\nТеперь пришли фото или видео 📷", parse_mode="HTML")
+        return
 
     elif tpl == "AM2":
         if has_photo:
@@ -6337,6 +6332,31 @@ def on_tpl(c):
     except:
         pass
 
+
+@bot.callback_query_handler(func=lambda c: c.data in ("am_lines:3", "am_lines:4"))
+def on_am_lines(c):
+    uid = c.from_user.id
+    st = user_state.get(uid) or {}
+    if st.get("step") != "waiting_am_lines" or st.get("template") != "AM":
+        safe_answer_callback_query(c.id, "Меню устарело")
+        return
+    st["am_lines"] = int(c.data.split(":")[1])
+    st["step"] = "waiting_action"
+    user_state[uid] = st
+    safe_answer_callback_query(c.id, "Оформляю заголовок")
+    safe_delete_message(c.message.chat.id, c.message.message_id)
+    if has_design_video(st):
+        video_template_preview(uid, c.message.chat.id)
+        return
+    try:
+        card = make_card(st["photo_bytes"], st["title"], "AM", am_lines=st["am_lines"])
+        st["card_bytes"] = card.getvalue()
+        caption = build_caption_html(st["title"], st.get("body_raw", ""))
+        send_photo_with_retry(c.message.chat.id, BytesIO(st["card_bytes"]), caption=caption, parse_mode="HTML", reply_markup=preview_kb())
+    except Exception as e:
+        logger.exception("Error creating AM card")
+        st["step"] = "waiting_template"
+        send_message_with_retry(c.message.chat.id, f"❌ Ошибка при создании карточки: {e}", reply_markup=template_kb())
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("text_pos:"))
 def on_text_position(c):
