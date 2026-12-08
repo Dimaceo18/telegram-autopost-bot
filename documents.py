@@ -4,6 +4,30 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 BASE=Path(__file__).resolve().parent
 BTN='📑 Документы'
+PUBLIC='Для пабликов'
+BLOG='Для блогеров'
+BLOGGERS={'Чтопочем':['https://www.instagram.com/chtopochem_minsk/'],'Куда Минск':['https://www.instagram.com/kudaminsk/'],'Затестил':['https://www.instagram.com/zatestil/']}
+BLOGGERS['Все сразу']=[url for urls in BLOGGERS.values() for url in urls]
+def blogger_template(kind):
+ ext='docx' if kind=='dogovor' else 'xlsx'
+ for stem in (kind+' - blogger',kind+'-blogger',kind+'_blogger'):
+  path=BASE/f'{stem}.{ext}'
+  if path.is_file():return path
+ raise ValueError(f'Не найден шаблон {kind} - blogger.{ext}')
+def pricing(o):
+ if o.get('section')==BLOG:
+  from decimal import Decimal
+  price=Decimal(o['price']); a=(price/2).quantize(Decimal('0.01')); b=price-a
+  return {'название':o['blogger'],'площадки':[{'url':u} for u in BLOGGERS[o['blogger']]]},price,a,b
+ t=tariffs(); tariff=t[o['tariff']]; price=tariff[o['mode']]; split=t['разбивка_сумм'][str(price)]; return tariff,price,split['разработка'],split['размещение']
+def money_words(price):
+ from num2words import num2words
+ from decimal import Decimal
+ if isinstance(price,Decimal):
+  rub=int(price); kop=int((price-rub)*100)
+  return num2words(rub,lang='ru')+f' бел. руб. {kop:02d} коп.'
+ return num2words(price,lang='ru')+' белорусских рублей'
+
 BACK='↩️ Главное меню'
 NEW='➕ Новый контрагент'
 UPDATE='🔄 Обновить старые документы'
@@ -64,9 +88,9 @@ def generate(c,o):
  from docx import Document
  from openpyxl import load_workbook
  from num2words import num2words
- t=tariffs(); tariff=t[o['tariff']]; price=tariff[o['mode']]; split=t['разбивка_сумм'][str(price)]; a,b=split['разработка'],split['размещение']; assert a+b==price
- d=datetime.strptime(o['date'],'%d.%m.%Y'); act=datetime.strptime(o['act'],'%d.%m.%Y'); n=o['number']; sn=o['invoice']; an=o['actnum']; words=num2words(price,lang='ru')+' белорусских рублей'; urls='\n'.join(p['url']+(' + Stories' if o['mode']=='цена_пост_stories' and 'instagram' in p['url'] else '') for p in tariff['площадки']); req=f"УНП: {c['unp']}\nР/С: {c['iban']} в {c['bank']}, БИК: {c['bic']}"; intro=f"{c['full']} в лице {c['sign_clause']}"; files=[]
- doc=Document(BASE/'dogovor.docx')
+ tariff,price,a,b=pricing(o); assert a+b==price
+ d=datetime.strptime(o['date'],'%d.%m.%Y'); act=datetime.strptime(o['act'],'%d.%m.%Y'); n=o['number']; sn=o['invoice']; an=o['actnum']; words=money_words(price); urls='\n'.join(p['url']+(' + Stories' if o['mode']=='цена_пост_stories' and 'instagram' in p['url'] else '') for p in tariff['площадки']); req=f"УНП: {c['unp']}\nР/С: {c['iban']} в {c['bank']}, БИК: {c['bic']}"; intro=f"{c['full']} в лице {c['sign_clause']}"; files=[]
+ doc=Document(blogger_template('dogovor') if o.get('section')==BLOG else BASE/'dogovor.docx')
  pairs={'№410':'№'+n,'«30» октября 2026 г.':f'«{d.day}» {MONTHS[d.month-1]} {d.year} г.','Общество с ограниченной ответственностью «Школа Вокала Фа Соль» в лице заместителя директора Запрегаева К.В., действующей на основании доверенности №109 от 16.09.2026г':intro,'31.12.2026':f'31.12.{d.year}','ООО “ШКОЛА ВОКАЛА ФА СОЛЬ”':c['name'],' Адрес: БЕЛАРУСЬ, Г. МИНСК, ул. Кульман 9, ':'Адрес: '+c['address'],'УНП: 193607762 ': 'УНП: '+c['unp'],'Р/С: BY47ALFA30122B37600010270000 в BYN в ЗАО «Альфа-Банк», БИК: ALFABY2X”':req.split('\n')[1],'Запрегаев К.В.':c['sign']}
  for p in doc.element.xpath('.//w:p'):
   for old,new in pairs.items():replace(p,old,new)
@@ -74,13 +98,15 @@ def generate(c,o):
   f=io.BytesIO(); obj.save(f); f.seek(0); f.name=name; files.append(f)
  save(doc,f'Договор {n}.docx')
  for kind in ('schet','akt'):
-  wb=load_workbook(BASE/f'{kind}.xlsx'); w=wb.active
+  wb=load_workbook(blogger_template(kind) if o.get('section')==BLOG else BASE/f'{kind}.xlsx'); w=wb.active
   if kind=='schet':
    vals={'F3':f'Счет-фактура №{sn} согласно договору №{n}','F5':date_ru(d)+' года','D12':c['name'],'D14':c['address'],'C15':req,'C19':'Разработка макета рекламного объявления (текста и фото)','F19':a,'G19':a,'C20':'Размещение рекламных объявлений: '+tariff['название'],'C21':urls,'E21':1,'F21':b,'G21':b,'E33':2,'F33':price,'C34':'К оплате (без НДС): '+words,'C42':c['role']+' '+c['sign']}; name=f'Счёт {sn} - {n}.xlsx'; w.row_dimensions[21].height=min(400,max(w.row_dimensions[21].height or 15,15*len(urls.splitlines())))
   else:
    vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно счёту-фактуре №{sn} к договору №{n}','H5':date_ru(act)+' г.','A7':'Общество с ограниченной ответственностью «Храмцов Медиа» в лице директора Храмцова Павла Александровича, именуемое в дальнейшем «Исполнитель», и '+intro+', именуемое в дальнейшем «Заказчик», составили настоящий Акт о том, что Исполнителем были выполнены Заказчику следующие работы (оказаны услуги):','A10':'Создание рекламного материала (текст и изображение)','C10':a,'F10':a,'I10':a,'A11':'Размещение рекламных материалов: '+tariff['название']+'\n'+urls,'C11':b,'F11':b,'I11':b,'I18':b,'F19':price,'I19':price,'C21':words,'F32':c['name'],'F33':c['address'],'F34':req,'F38':c['role'],'H38':c['sign']}; name=f'Акт {an} - {n}.xlsx'; w.row_dimensions[11].height=min(400,max(w.row_dimensions[11].height or 15,15*(len(urls.splitlines())+1)))
+  if o.get('section')==BLOG:
+   vals['C19' if kind=='schet' else 'A10']='Создание рекламного материала'
   write_values(w,vals)
-  set_social_network_total(w,kind,o['tariff'])
+  set_social_network_total(w,kind,o.get('tariff','blogger'))
   remove_black_fills(wb)
   save(wb,name)
  return files
@@ -160,8 +186,10 @@ def install(bot, main_menu, clear_state):
   kb=ReplyKeyboardMarkup(resize_keyboard=True); [kb.row(KeyboardButton(x)) for x in buttons]; kb.row(KeyboardButton(BACK)); bot.send_message(m.chat.id,t,reply_markup=kb)
  def choose(m,s):
   with db() as con: names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
-  s['step']='client'; say(m,'Выберите контрагента:',[NEW,UPDATE]+([DELETE] if names else [])+names)
+  s['step']='client'; say(m,'Выберите контрагента:',[NEW]+([UPDATE] if s.get('section')!=BLOG else [])+([DELETE] if names else [])+names)
  def pick_tariff(m,s):
+  if s.get('section')==BLOG:
+   s['step']='blogger';say(m,'Выберите блогера:',list(BLOGGERS));return
   s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
  def next_field(m,s):
   c=s['client']
@@ -193,10 +221,20 @@ def install(bot, main_menu, clear_state):
   if text in (BACK,CANCEL,'/cancel','/start','/help','/stop'):
    states.pop(uid,None); clear_state(uid); bot.send_message(m.chat.id,'Главное меню',reply_markup=main_menu());return
   if text in (BTN,'/documents'):
-   clear_state(uid); states[uid]={}; choose(m,states[uid]);return
+   clear_state(uid); states[uid]={'step':'section'}; say(m,'Выберите направление:',[PUBLIC,BLOG]);return
   s=states[uid]; step=s['step']
   try:
-   if step=='upload_old':
+   if step=='section':
+    if text not in (PUBLIC,BLOG):raise ValueError('Выберите направление.')
+    s['section']=text;choose(m,s)
+   elif step=='blogger':
+    if text not in BLOGGERS:raise ValueError('Выберите блогера из списка.')
+    s['blogger']=text;s['step']='blog_price';say(m,'Введите общую стоимость услуг в BYN, например 850 или 850,50.')
+   elif step=='blog_price':
+    from decimal import Decimal
+    if not re.fullmatch(r'\d{1,8}(?:[.,]\d{1,2})?',text) or Decimal(text.replace(',','.'))<=0:raise ValueError('Введите положительную сумму в BYN, до двух знаков после запятой.')
+    s['price']=str(Decimal(text.replace(',','.')).quantize(Decimal('0.01')));s['mode']='blogger';s['step']='number';say(m,'Введите номер договора')
+   elif step=='upload_old':
     if text!='Продолжить' or not s.get('old_files'):raise ValueError('Пришлите Excel-файл или нажмите «Продолжить» после загрузки.')
     pick_tariff(m,s)
    elif step=='old_date':
@@ -238,6 +276,7 @@ def install(bot, main_menu, clear_state):
     choose(m,s);return
    elif step=='client':
     if text==UPDATE:
+     if s.get('section')==BLOG:raise ValueError('Обновление старых файлов доступно в разделе для пабликов.')
      s.clear();s['step']='upload_old';say(m,'Пришлите старый счёт или акт в формате .xlsx. Можно оба файла по очереди.');return
     if text==DELETE:
      with db() as con:names=[r[0] for r in con.execute('SELECT name FROM clients ORDER BY name')]
@@ -289,7 +328,7 @@ def install(bot, main_menu, clear_state):
      s['step']='date';say(m,'Дата договора (ДД.ММ.ГГГГ):',['Сегодня'])
     elif step=='invoice':s['step']='actnum';say(m,'Номер акта:',['01'])
     else:
-     s['step']='confirm';t=tariffs()[s['tariff']];say(m,f"{s['client']['name']}\n{t['название']} — {t[s['mode']]} BYN\nДоговор №{s['number']} от {s['date']}\nСчёт №{s['invoice']} от {s['date']}\nАкт №{s['actnum']} от {s['act']}",['Создать документы'])
+     s['step']='confirm';t,price,a,b=pricing(s);say(m,f"{s['client']['name']}\n{t['название']} — {price} BYN\nСоздание: {a} BYN; размещение: {b} BYN\nДоговор №{s['number']} от {s['date']}\nСчёт №{s['invoice']} от {s['date']}\nАкт №{s['actnum']} от {s['act']}",['Создать документы'])
    elif step in ('date','act'):
     if text=='Сегодня' and step=='date':d=datetime.now(ZoneInfo('Europe/Minsk'))
     elif text=='Следующий день' and step=='act':d=datetime.strptime(s['date'],'%d.%m.%Y')+timedelta(days=1)
