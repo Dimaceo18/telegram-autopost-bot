@@ -10,7 +10,7 @@ BLOGGERS={'Чтопочем':['https://www.instagram.com/chtopochem_minsk/'],'К
 BLOGGERS['Все сразу']=[url for urls in BLOGGERS.values() for url in urls]
 def blogger_template(kind):
  ext='docx' if kind=='dogovor' else 'xlsx'
- for stem in (kind.capitalize()+'-blogger',kind+' - blogger',kind+'-blogger',kind+'_blogger'):
+ for stem in (kind.capitalize()+'-blogger',kind.capitalize()+' - blogger',kind+' - blogger',kind+'-blogger',kind+'_blogger'):
   path=BASE/f'{stem}.{ext}'
   if path.is_file():return path
  raise ValueError(f'Не найден шаблон {kind.capitalize()}-blogger.{ext}')
@@ -84,7 +84,49 @@ def set_social_network_total(w, kind, tariff_code):
  networks = {'premium': '"Instagram" , "Вконтакте", "Телеграм".', 'solo_tg': '"Телеграм"'}.get(tariff_code, '"Instagram"')
  writable_cell(w,'C32' if kind == 'schet' else 'A18').value = 'Всего за размещение рекламных объявлений в сообществах соц. cетей: ' + networks
 
+def generate_blogger(c,o):
+ from docx import Document
+ from openpyxl import load_workbook
+ from openpyxl.styles import Alignment
+ from copy import copy
+ tariff,price,a,b=pricing(o)
+ d=datetime.strptime(o['date'],'%d.%m.%Y'); act=datetime.strptime(o['act'],'%d.%m.%Y')
+ n=o['number']; sn=o['invoice']; an=o['actnum']; words=money_words(price)
+ urls='\n'.join(BLOGGERS[o['blogger']]); placement='Размещение контента в Instagram:\n'+urls
+ tax='УНП '+c['unp']+(' ОКПО '+c['okpo'] if c.get('okpo') else '')
+ bank='Банк: р/с '+c['iban']+' в '+c['bank']+', БИК: '+c['bic']+('\n'+c['bank_address'] if c.get('bank_address') else '')
+ files=[]
+ def save(obj,name):
+  f=io.BytesIO(); obj.save(f); f.seek(0); f.name=name; files.append(f)
+ doc=Document(blogger_template('dogovor'))
+ old_intro='Общество с ограниченной ответственностью «Новый Альянс» в лице директора Пашека Игоря Валентиновича, действующего на основании Устава'
+ for p in doc.element.xpath('.//w:p'):
+  for old,new in [('№431','№'+n),('27 ноября 2026 г.',date_ru(d)+' г.'),(old_intro,c['full']+' в лице '+c['sign_clause'])]:replace(p,old,new)
+ table=next(t for t in doc.tables if len(t.rows)==8 and 'Заказчик:' in t.rows[0].cells[5].text)
+ def fill_cell(cell,value):
+  p=cell.paragraphs[0]
+  if p.runs:
+   p.runs[0].text=value
+   for r in p.runs[1:]:r.text=''
+  else:p.add_run(value)
+  for extra in cell.paragraphs[1:]:extra._element.getparent().remove(extra._element)
+ for row,col,value in [(1,5,c['full']),(2,5,'Юридический адрес: '+c['address']),(3,5,bank),(4,5,tax),(5,5,c['role']),(5,7,c['sign'])]:fill_cell(table.rows[row].cells[col],value)
+ save(doc,f'Договор {n}.docx')
+ for kind in ('schet','akt'):
+  wb=load_workbook(blogger_template(kind)); w=wb.active
+  if kind=='schet':
+   vals={'F3':f'Счет-фактура №{sn} согласно договору №{n}','F5':date_ru(d)+' г.','D12':c['name'],'D14':c['address'],'C15':bank+'\n'+tax,'C20':'Подготовка, создание фото/видео материала','F20':a,'G20':a,'C21':placement,'F21':b,'G21':b,'F22':price,'G22':price,'C23':'К оплате (без НДС): '+words,'C31':c['role']+': '+c['sign']}; name=f'Счёт {sn} - {n}.xlsx'; rows={'C21':21,'C15':15,'D14':14,'C31':31}
+  else:
+   vals={'A2':f'Акт выполненных работ (оказанных услуг) №{an}','A4':f'согласно договору №{n}','H5':date_ru(act)+' г.','A7':'ООО «Храмцов Медиа» (именуемый в дальнейшем Исполнитель) и '+c['name']+' (именуемое в дальнейшем Заказчик), составили настоящий акт о том, что Исполнителем были выполнены Заказчику следующие работы (оказаны услуги):','A11':'Подготовка, создание фото/видео материала','E11':a,'F11':a,'A12':placement,'E12':b,'F12':b,'E13':price,'F13':price,'C15':words,'F25':c['name'],'F26':c['address'],'F27':bank,'F31':tax,'F32':c['role'],'I33':c['sign']}; name=f'Акт {an} - {n}.xlsx'; rows={'A12':12,'F26':26,'F27':27,'F32':32,'A7':7}
+  write_values(w,vals)
+  for address,row in rows.items():
+   cell=writable_cell(w,address); align=copy(cell.alignment); align.wrap_text=True; cell.alignment=align
+   lines=sum(max(1,(len(line)+34)//35) for line in str(cell.value).splitlines()); w.row_dimensions[row].height=min(400,max(w.row_dimensions[row].height or 15,15*lines))
+  remove_black_fills(wb); save(wb,name)
+ return files
+
 def generate(c,o):
+ if o.get('section')==BLOG:return generate_blogger(c,o)
  from docx import Document
  from openpyxl import load_workbook
  from num2words import num2words
