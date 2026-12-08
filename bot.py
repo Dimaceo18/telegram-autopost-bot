@@ -4699,7 +4699,13 @@ def _processed_audio_bytes(data, action, music=None):
             result = f.read(MAX_FILE_SIZE + 1)
         if len(result) > MAX_FILE_SIZE:
             raise ValueError("Готовое видео превышает 50 МБ")
-        return BytesIO(result)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", dest],
+                               capture_output=True, text=True, check=True, timeout=30)
+        width, height = map(int, probe.stdout.strip().split("x"))
+        if width <= 0 or height <= 0:
+            raise ValueError("Не удалось определить размеры видео")
+        return BytesIO(result), width, height
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("postaudio:"))
 def on_processed_audio(c):
@@ -4726,8 +4732,8 @@ def on_processed_audio(c):
             if action != "silent" and not music:
                 raise RuntimeError("Не удалось скачать аудио")
             for data, caption, parse_mode in job[3]:
-                result = _processed_audio_bytes(data, action, music)
-                if not send_video_with_retry(chat_id, result, caption=caption, parse_mode=parse_mode):
+                result, width, height = _processed_audio_bytes(data, action, music)
+                if not send_video_with_retry(chat_id, result, caption=caption, parse_mode=parse_mode, width=width, height=height):
                     raise RuntimeError("Telegram не принял видео")
         except Exception as exc:
             logger.exception("Processed audio failed")
