@@ -3460,7 +3460,7 @@ def on_watermark_type(c):
         if not st.get("designed_video_id"):
             file_id = st.get("video_file_id") or st["video_info"]["file_id"]
             clear_state(uid)
-            _send_plain_video_watermark(c.message.chat.id, file_id, wm_type)
+            _send_plain_video_watermark(c.message.chat.id, file_id, wm_type, uid)
             send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
             return
         user_state[uid] = st
@@ -4657,12 +4657,91 @@ def _crop_video_bytes(data, w, h, watermark=None, raised=True, duration_limit=12
                 return out
         raise ValueError("Не удалось уменьшить видео до 50 МБ.")
 
+# Audio follow-up for already processed videos, independent of user_state.
+_post_audio_jobs = {}
+_post_audio_lock = threading.Lock()
+
+def _offer_processed_audio(uid, chat_id, videos):
+    if not videos:
+        return
+    import uuid
+    token = uuid.uuid4().hex[:16]
+    with _post_audio_lock:
+        now = time.monotonic()
+        for key, job in list(_post_audio_jobs.items()):
+            if now - job[0] > 900:
+                _post_audio_jobs.pop(key, None)
+        while _post_audio_jobs and (len(_post_audio_jobs) >= 8 or sum(sum(len(v[0]) for v in j[3]) for j in _post_audio_jobs.values()) + sum(len(v[0]) for v in videos) > 100 * 1024 * 1024):
+            _post_audio_jobs.pop(next(iter(_post_audio_jobs)))
+        _post_audio_jobs[token] = (now, uid, chat_id, videos)
+    kb = InlineKeyboardMarkup(row_width=2)
+    for label, action in [("📢 Важное", "важная"), ("🎵 Обычное", "обычная"), ("🔊 Оригинальный звук", "original"), ("🔇 Без звука", "silent")]:
+        kb.add(InlineKeyboardButton(label, callback_data=f"postaudio:{token}:{action}"))
+    send_message_with_retry(chat_id, "🎵 Наложить аудио на видео?", reply_markup=kb)
+
+def _processed_audio_bytes(data, action, music=None):
+    with tempfile.TemporaryDirectory(prefix="post_audio_") as folder:
+        src = os.path.join(folder, "input.mp4")
+        dest = os.path.join(folder, "output.mp4")
+        with open(src, "wb") as f:
+            f.write(data)
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src]
+        if action == "silent":
+            cmd += ["-map", "0:v:0", "-an"]
+        else:
+            audio = os.path.join(folder, "music.mp3")
+            with open(audio, "wb") as f:
+                f.write(music)
+            cmd += ["-stream_loop", "-1", "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest"]
+        cmd += ["-c:v", "copy", "-movflags", "+faststart", dest]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=600)
+        with open(dest, "rb") as f:
+            result = f.read(MAX_FILE_SIZE + 1)
+        if len(result) > MAX_FILE_SIZE:
+            raise ValueError("Готовое видео превышает 50 МБ")
+        return BytesIO(result)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("postaudio:"))
+def on_processed_audio(c):
+    safe_answer_callback_query(c.id)
+    _, token, action = c.data.split(":", 2)
+    if action not in ("original", "silent", "важная", "обычная"):
+        return
+    with _post_audio_lock:
+        job = _post_audio_jobs.get(token)
+        if job and job[1:3] == (c.from_user.id, c.message.chat.id) and time.monotonic() - job[0] <= 900:
+            _post_audio_jobs.pop(token)
+        else:
+            job = None
+    if not job:
+        send_message_with_retry(c.message.chat.id, "Видео больше не сохранено. Обработайте его заново.")
+        return
+    if action == "original":
+        send_message_with_retry(c.message.chat.id, "✅ Оригинальный звук сохранён.")
+        return
+    def worker():
+        chat_id = job[2]
+        try:
+            music = download_audio_from_github(action) if action != "silent" else None
+            if action != "silent" and not music:
+                raise RuntimeError("Не удалось скачать аудио")
+            for data, caption, parse_mode in job[3]:
+                result = _processed_audio_bytes(data, action, music)
+                if not send_video_with_retry(chat_id, result, caption=caption, parse_mode=parse_mode):
+                    raise RuntimeError("Telegram не принял видео")
+        except Exception as exc:
+            logger.exception("Processed audio failed")
+            send_message_with_retry(chat_id, f"❌ Ошибка аудио: {exc}")
+            _offer_processed_audio(job[1], chat_id, job[3])
+    threading.Thread(target=worker, daemon=True).start()
+
 def _run_crop(uid, chat_id, fmt, watermark=None, st=None):
     st = st if st is not None else (user_state.get(uid) or {})
     w, h = CROP_FORMATS[fmt]
     photos = st.get("crop_photos", [])
     videos = st.get("crop_videos", [])
     success, failures = 0, []
+    audio_videos = []
     # Each media is sent separately to support mixed albums and Telegram size limits.
     for i, photo in enumerate(photos, 1):
         try:
@@ -4703,6 +4782,7 @@ def _run_crop(uid, chat_id, fmt, watermark=None, st=None):
                 raise ValueError("Готовый MP4 превышает лимит отправки 50 МБ")
             if not send_video_with_retry(chat_id, result, caption=f"✂️ Видео {i} · {fmt}", width=w, height=h):
                 raise RuntimeError("Telegram не принял видео")
+            audio_videos.append((result.getvalue(), f"✂️ Видео {i} · {fmt}", None))
             success += 1
         except Exception as exc:
             logger.exception("Crop video failed")
@@ -4711,6 +4791,7 @@ def _run_crop(uid, chat_id, fmt, watermark=None, st=None):
     if failures:
         message += "\n" + "\n".join(failures[:5])
     send_message_with_retry(chat_id, message, reply_markup=main_menu_kb())
+    _offer_processed_audio(uid, chat_id, audio_videos)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("crop:"))
 def on_crop_callback(c):
@@ -6076,6 +6157,8 @@ def video_template_preview(uid, chat_id, watermark=None):
         if not sent:
             raise RuntimeError("Telegram не принял MP4")
         st["designed_video_id"] = sent.video.file_id
+        if watermark:
+            _offer_processed_audio(uid, chat_id, [(data.getvalue() if hasattr(data, "getvalue") else bytes(data), caption, "HTML")])
         st["step"] = "waiting_action"
         st["card_bytes"] = None
     except Exception:
@@ -6712,7 +6795,7 @@ def on_direct_video_callback(c):
 # =========================
 # ОБРАБОТЧИКИ СООБЩЕНИЙ
 # =========================
-def _send_plain_video_watermark(chat_id, file_id, kind):
+def _send_plain_video_watermark(chat_id, file_id, kind, uid):
     try:
         data = tg_file_bytes(file_id)
         if len(data) > MAX_FILE_SIZE:
@@ -6720,6 +6803,7 @@ def _send_plain_video_watermark(chat_id, file_id, kind):
         result = _crop_video_bytes(data, None, None, kind, raised=False)
         if not send_video_with_retry(chat_id, result, caption="💧 Водяной знак нанесён!"):
             raise RuntimeError("Telegram не принял видео")
+        _offer_processed_audio(uid, chat_id, [(result.getvalue(), "💧 Водяной знак нанесён!", None)])
     except Exception as exc:
         logger.exception("Video watermark failed")
         send_message_with_retry(chat_id, f"❌ Ошибка: {exc}")
@@ -6736,7 +6820,7 @@ def on_waiting_watermark_video(message):
         return
     kind = st.get("watermark_type", "mn")
     clear_state(message.from_user.id)
-    _send_plain_video_watermark(message.chat.id, media.file_id, kind)
+    _send_plain_video_watermark(message.chat.id, media.file_id, kind, message.from_user.id)
     send_message_with_retry(message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
 
 @bot.message_handler(content_types=["text", "photo", "video", "document", "audio", "animation", "voice", "video_note"], 
