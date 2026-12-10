@@ -217,6 +217,7 @@ def main_menu_kb():
     kb.row(KeyboardButton(BTN_PRICES), KeyboardButton(BTN_MAKE_VIDEO))
     kb.row(KeyboardButton(BTN_SLIDESHOW))
     kb.row(KeyboardButton(BTN_SLIDESHOW_TTS))
+    kb.row(KeyboardButton("🎬 Конвертер видео"))
     kb.row(KeyboardButton("📑 Документы"))
     return kb
 
@@ -2862,22 +2863,158 @@ def get_schedule_text() -> str:
 # =========================
 # HEALTH CHECK
 # =========================
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import secrets
+import json
+from urllib.parse import urlsplit
+
+_converter_links = {}
+_converter_lock = threading.Lock()
+_converter_slot = threading.BoundedSemaphore(1)
+_CONVERTER_MAX = 500_000_000
+
+
+def _converter_offer(message):
+    if message.chat.type != 'private':
+        return
+    base = (os.getenv('RENDER_EXTERNAL_URL') or os.getenv('VIDEO_UPLOAD_URL') or '').rstrip('/')
+    if not base.startswith('https://'):
+        send_message_with_retry(message.chat.id, 'Укажите HTTPS-адрес сервиса в VIDEO_UPLOAD_URL на Render.')
+        return
+    token = secrets.token_urlsafe(32)
+    with _converter_lock:
+        now = time.time()
+        for key in list(_converter_links):
+            if _converter_links[key][2] < now or _converter_links[key][0] == message.from_user.id:
+                _converter_links.pop(key, None)
+        _converter_links[token] = (message.from_user.id, message.chat.id, now + 900)
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton('📤 Загрузить большое видео', url=base + '/convert/' + token))
+    send_message_with_retry(message.chat.id, '🎬 Конвертер видео\nЗагрузите файл до 500 МБ. Ссылка действует 15 минут. Выберите 49 МБ или 19 МБ для дальнейшей обработки.', reply_markup=kb)
+
+
+def _converter_encode(src, dst, target):
+    info = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_format','-show_streams','-of','json',src], timeout=30))
+    streams = info.get('streams', [])
+    if not any(s.get('codec_type') == 'video' for s in streams):
+        raise ValueError('В файле нет видео')
+    duration = float(info['format']['duration'])
+    if not 0 < duration <= 7200:
+        raise ValueError('Допустимая длительность до 2 часов')
+    audio = any(s.get('codec_type') == 'audio' for s in streams)
+    total = int(target * 8 * .94 / duration)
+    ab = min(96000, max(24000, total // 5)) if audio else 0
+    vb = total - ab
+    if vb < 30000:
+        raise ValueError('Видео слишком длинное для выбранного размера')
+    for attempt in range(3):
+        height = 1080 if vb >= 1800000 else 720 if vb >= 650000 else 480 if vb >= 250000 else 360
+        cmd = ['ffmpeg','-nostdin','-v','error','-y','-i',src,'-map','0:v:0','-map','0:a:0?', '-vf',f"scale=w='min(iw,{height*16//9})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",'-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-b:v',str(vb),'-c:a','aac','-b:a',str(ab or 64000),'-movflags','+faststart',dst]
+        subprocess.run(cmd, check=True, timeout=3600, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        size = os.path.getsize(dst)
+        if size <= target:
+            return
+        vb = int(vb * target / size * .85)
+    raise ValueError('Не удалось достичь выбранного размера')
+
+
+def _converter_worker(folder, uid, chat, target):
+    try:
+        send_message_with_retry(chat, '⏳ Видео загружено. Сжимаю, это может занять несколько минут.')
+        dst = os.path.join(folder, 'compressed.mp4')
+        _converter_encode(os.path.join(folder,'source'), dst, target)
+        with open(dst,'rb') as f:
+            sent = send_video_with_retry(chat, f, caption=f'✅ Готово: {os.path.getsize(dst)/1_000_000:.1f} МБ')
+        if not sent:
+            raise RuntimeError('Не удалось отправить видео')
+        if target <= 19_000_000:
+            send_message_with_retry(chat, 'Перешлите полученное видео обратно боту для обрезки, водяного знака или оформления.')
+        else:
+            send_message_with_retry(chat, 'Для дальнейшей обработки выберите режим до 19 МБ в конвертере.')
+    except Exception:
+        logger.exception('Video converter failed')
+        send_message_with_retry(chat, '❌ Не удалось конвертировать видео. Попробуйте другой файл или размер.')
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        _converter_slot.release()
+
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('Content-type', 'text/html; charset=utf-8')
+    def _reply(self, status, body, content_type='text/plain; charset=utf-8'):
+        data = body.encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Referrer-Policy','no-referrer')
         self.end_headers()
-        self.wfile.write("Бот запущен! 🤖".encode('utf-8'))
+        self.wfile.write(data)
+
+    def _token(self):
+        path = urlsplit(self.path).path
+        return path.split('/')[-1] if path.startswith('/convert/') else ''
+
+    def do_GET(self):
+        token = self._token()
+        if not token:
+            return self._reply(200, 'Бот запущен! 🤖')
+        with _converter_lock:
+            entry = _converter_links.get(token)
+        if not entry or entry[2] < time.time():
+            return self._reply(403, 'Ссылка истекла. Получите новую в боте.')
+        return self._reply(200, '''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Конвертер видео</title><style>body{font:17px system-ui;max-width:480px;margin:40px auto;padding:20px}button,select,input{font:inherit;margin:12px 0;max-width:100%}button{padding:12px;width:100%}progress{width:100%}</style><h2>Конвертер видео</h2><p>Загрузите видео до 500 МБ. Результат придёт в Telegram.</p><input id="file" type="file" accept="video/*"><br><select id="size"><option value="49">До 49 МБ</option><option value="19">До 19 МБ (для обработки)</option></select><button id="go">Загрузить и сжать</button><progress id="p" max="100" value="0"></progress><p id="status"></p><script>go.onclick=()=>{const f=document.getElementById('file').files[0];if(!f||f.size>500000000){document.getElementById('status').textContent='Выберите файл до 500 МБ';return;}go.disabled=true;const x=new XMLHttpRequest();x.open('POST',location.pathname+'?size='+size.value);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total*100};x.onload=()=>{document.getElementById('status').textContent=x.responseText;go.disabled=x.status===202};x.onerror=()=>{document.getElementById('status').textContent='Ошибка загрузки. Попробуйте снова.';go.disabled=false};x.send(f)};</script></html>''','text/html; charset=utf-8')
+
+    def do_POST(self):
+        token = self._token()
+        with _converter_lock:
+            entry = _converter_links.get(token)
+        if not entry or entry[2] < time.time():
+            return self._reply(403,'Ссылка недействительна.')
+        try:
+            length = int(self.headers.get('Content-Length','0'))
+        except ValueError:
+            length = 0
+        if not 0 < length <= _CONVERTER_MAX:
+            return self._reply(413,'Допустимый размер до 500 МБ.')
+        if not _converter_slot.acquire(blocking=False):
+            return self._reply(429,'Конвертер занят. Попробуйте позже.')
+        folder = None
+        started = False
+        try:
+            self.connection.settimeout(90)
+            folder = tempfile.mkdtemp(prefix='video_convert_')
+            with open(os.path.join(folder,'source'),'wb') as f:
+                remaining = length
+                while remaining:
+                    chunk = self.rfile.read(min(1024*1024,remaining))
+                    if not chunk:
+                        raise IOError('Incomplete upload')
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            with _converter_lock:
+                _converter_links.pop(token,None)
+            target = 19_000_000 if urlsplit(self.path).query == 'size=19' else 49_000_000
+            threading.Thread(target=_converter_worker,args=(folder,entry[0],entry[1],target),daemon=True).start()
+            started = True
+            self._reply(202,'Видео принято. Результат придёт в Telegram.')
+        except Exception:
+            logger.exception('Converter upload failed')
+            if not started:
+                self._reply(400,'Загрузка не завершена. Попробуйте снова.')
+        finally:
+            if not started:
+                if folder: shutil.rmtree(folder,ignore_errors=True)
+                _converter_slot.release()
+
     def log_message(self, format, *args):
         return
+
 
 def run_http_server():
     try:
         port = int(os.environ.get('PORT', 10000))
         server_address = ('0.0.0.0', port)
-        httpd = HTTPServer(server_address, HealthCheckHandler)
+        httpd = ThreadingHTTPServer(server_address, HealthCheckHandler)
         logger.info(f"🌐 Health check server started on port {port}")
         httpd.serve_forever()
     except Exception as e:
@@ -6940,6 +7077,11 @@ def _send_plain_video_watermark(chat_id, file_id, kind, uid):
     except Exception as exc:
         logger.exception("Video watermark failed")
         send_message_with_retry(chat_id, f"❌ Ошибка: {exc}")
+
+@bot.message_handler(commands=["convert"])
+@bot.message_handler(func=lambda m: m.text == "🎬 Конвертер видео")
+def handle_converter(message):
+    _converter_offer(message)
 
 from documents import install as install_documents
 install_documents(bot, main_menu_kb, clear_state)
