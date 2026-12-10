@@ -589,6 +589,7 @@ def ensure_fonts():
 
 def download_fonts():
     fonts_urls = {
+        "Montserrat-Variable.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf",
         "CaviarDreams.ttf": "https://github.com/paullang/evil-icons/raw/master/assets/fonts/CaviarDreams.ttf",
         "CaviarDreams_Bold.ttf": "https://github.com/paullang/evil-icons/raw/master/assets/fonts/CaviarDreams_Bold.ttf",
         "Montserrat-Black.ttf": "https://github.com/google/fonts/raw/main/ofl/montserrat/Montserrat-Black.ttf",
@@ -2890,7 +2891,7 @@ def _converter_offer(message):
         _converter_links[token] = (message.from_user.id, message.chat.id, now + 900)
     kb = InlineKeyboardMarkup()
     kb.add(InlineKeyboardButton('📤 Загрузить большое видео', url=base + '/convert/' + token))
-    send_message_with_retry(message.chat.id, '🎬 Конвертер видео\nЗагрузите файл до 500 МБ. Ссылка действует 15 минут. Выберите 49 МБ или 19 МБ для дальнейшей обработки.', reply_markup=kb)
+    send_message_with_retry(message.chat.id, '🎬 Конвертер видео\nЗагрузите файл до 500 МБ. Ссылка действует 15 минут. Выберите 15, 30 или 45 МБ. Для повторной обработки в боте выбирайте 15 МБ.', reply_markup=kb)
 
 
 def _converter_encode(src, dst, target):
@@ -2927,10 +2928,10 @@ def _converter_worker(folder, uid, chat, target):
             sent = send_video_with_retry(chat, f, caption=f'✅ Готово: {os.path.getsize(dst)/1_000_000:.1f} МБ')
         if not sent:
             raise RuntimeError('Не удалось отправить видео')
-        if target <= 19_000_000:
+        if target <= 15_000_000:
             send_message_with_retry(chat, 'Перешлите полученное видео обратно боту для обрезки, водяного знака или оформления.')
         else:
-            send_message_with_retry(chat, 'Для дальнейшей обработки выберите режим до 19 МБ в конвертере.')
+            send_message_with_retry(chat, 'Для дальнейшей обработки выберите режим до 15 МБ в конвертере.')
     except Exception:
         logger.exception('Video converter failed')
         send_message_with_retry(chat, '❌ Не удалось конвертировать видео. Попробуйте другой файл или размер.')
@@ -2962,7 +2963,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             entry = _converter_links.get(token)
         if not entry or entry[2] < time.time():
             return self._reply(403, 'Ссылка истекла. Получите новую в боте.')
-        return self._reply(200, '''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Конвертер видео</title><style>body{font:17px system-ui;max-width:480px;margin:40px auto;padding:20px}button,select,input{font:inherit;margin:12px 0;max-width:100%}button{padding:12px;width:100%}progress{width:100%}</style><h2>Конвертер видео</h2><p>Загрузите видео до 500 МБ. Результат придёт в Telegram.</p><input id="file" type="file" accept="video/*"><br><select id="size"><option value="49">До 49 МБ</option><option value="19">До 19 МБ (для обработки)</option></select><button id="go">Загрузить и сжать</button><progress id="p" max="100" value="0"></progress><p id="status"></p><script>go.onclick=()=>{const f=document.getElementById('file').files[0];if(!f||f.size>500000000){document.getElementById('status').textContent='Выберите файл до 500 МБ';return;}go.disabled=true;const x=new XMLHttpRequest();x.open('POST',location.pathname+'?size='+size.value);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total*100};x.onload=()=>{document.getElementById('status').textContent=x.responseText;go.disabled=x.status===202};x.onerror=()=>{document.getElementById('status').textContent='Ошибка загрузки. Попробуйте снова.';go.disabled=false};x.send(f)};</script></html>''','text/html; charset=utf-8')
+        return self._reply(200, '''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Конвертер видео</title><style>body{font:17px system-ui;max-width:480px;margin:40px auto;padding:20px}button,select,input{font:inherit;margin:12px 0;max-width:100%}button{padding:12px;width:100%}progress{width:100%}</style><h2>Конвертер видео</h2><p>Загрузите видео до 500 МБ. Результат придёт в Telegram.</p><input id="file" type="file" accept="video/*"><br><select id="size"><option value="15">До 15 МБ (для обработки)</option><option value="30">До 30 МБ</option><option value="45" selected>До 45 МБ</option></select><button id="go">Загрузить и сжать</button><progress id="p" max="100" value="0"></progress><p id="status"></p><script>go.onclick=()=>{const f=document.getElementById('file').files[0];if(!f||f.size>500000000){document.getElementById('status').textContent='Выберите файл до 500 МБ';return;}go.disabled=true;const x=new XMLHttpRequest();x.open('POST',location.pathname+'?size='+size.value);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total*100};x.onload=()=>{document.getElementById('status').textContent=x.responseText;go.disabled=x.status===202};x.onerror=()=>{document.getElementById('status').textContent='Ошибка загрузки. Попробуйте снова.';go.disabled=false};x.send(f)};</script></html>''','text/html; charset=utf-8')
 
     def do_POST(self):
         token = self._token()
@@ -2993,7 +2994,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
             with _converter_lock:
                 _converter_links.pop(token,None)
-            target = 19_000_000 if urlsplit(self.path).query == 'size=19' else 49_000_000
+            target = {'size=15': 15_000_000, 'size=30': 30_000_000, 'size=45': 45_000_000}.get(urlsplit(self.path).query, 45_000_000)
             threading.Thread(target=_converter_worker,args=(folder,entry[0],entry[1],target),daemon=True).start()
             started = True
             self._reply(202,'Видео принято. Результат придёт в Telegram.')
@@ -8136,6 +8137,148 @@ signal.signal(signal.SIGTERM, signal_handler)
 # =========================
 # MAIN
 # =========================
+
+# Optional outro for delivered private-chat videos. Cache on disk, not in RAM.
+_outro_jobs = {}
+_outro_lock = threading.RLock()
+_outro_slot = threading.BoundedSemaphore(1)
+_outro_send = bot.send_video
+_outro_group = bot.send_media_group
+
+def _outro_drop(token):
+    with _outro_lock:
+        job = _outro_jobs.pop(token, None)
+        if job:
+            shutil.rmtree(job[0], ignore_errors=True)
+
+def _outro_offer(msg, source):
+    if not msg or not getattr(msg, 'video', None) or msg.chat.type != 'private':
+        return
+    folder = tempfile.mkdtemp(prefix='outro_cache_')
+    path = os.path.join(folder, 'source.mp4')
+    token = secrets.token_hex(8)
+    try:
+        if isinstance(source, str):
+            if msg.video.file_size and msg.video.file_size > 20_000_000:
+                shutil.rmtree(folder, ignore_errors=True)
+                return
+            raw = tg_file_bytes(msg.video.file_id)
+            with open(path, 'wb') as f: f.write(raw)
+        elif isinstance(source, (bytes, bytearray)):
+            with open(path, 'wb') as f: f.write(source)
+        else:
+            pos = source.tell()
+            try:
+                source.seek(0)
+                with open(path, 'wb') as f: shutil.copyfileobj(source, f, 1024*1024)
+            finally: source.seek(pos)
+        size = os.path.getsize(path)
+        if not 0 < size <= 50*1024*1024:
+            shutil.rmtree(folder, ignore_errors=True)
+            return
+        with _outro_lock:
+            while _outro_jobs and (len(_outro_jobs) >= 8 or sum(j[4] for j in _outro_jobs.values()) + size > 150*1024*1024):
+                _outro_drop(next(iter(_outro_jobs)))
+            _outro_jobs[token] = (folder, msg.chat.id, msg.caption, getattr(msg, 'caption_entities', None), size)
+        timer = threading.Timer(900, _outro_drop, args=(token,)); timer.daemon = True; timer.start()
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton('🎬 Добавить концовку · 2 сек.', callback_data='outro:'+token))
+        bot.send_message(msg.chat.id, 'Добавить заставку в конец этого видео?', reply_markup=kb, reply_to_message_id=msg.message_id)
+    except Exception:
+        logger.exception('Outro offer failed')
+        _outro_drop(token)
+        shutil.rmtree(folder, ignore_errors=True)
+
+def _outro_video_wrapper(*args, **kwargs):
+    msg = _outro_send(*args, **kwargs)
+    source = kwargs.get('video', args[1] if len(args)>1 else None)
+    _outro_offer(msg, source)
+    return msg
+
+def _outro_group_wrapper(*args, **kwargs):
+    media = kwargs.get('media', args[1] if len(args)>1 else [])
+    messages = _outro_group(*args, **kwargs)
+    for item, msg in zip(media, messages or []):
+        if getattr(msg, 'video', None):
+            _outro_offer(msg, getattr(item, 'media', None))
+    return messages
+
+def _outro_render(src, dst, folder):
+    info = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',src], timeout=30))
+    v = next(x for x in info['streams'] if x['codec_type']=='video')
+    w,h = int(v['width']),int(v['height'])
+    rotation = next((x.get('rotation',0) for x in v.get('side_data_list',[]) if 'rotation' in x),0)
+    if int(rotation)%180: w,h=h,w
+    if w%2 or h%2: raise ValueError('Нечётный размер кадра не поддерживается без изменения размеров')
+    duration = float(info['format']['duration'])
+    fps = v.get('avg_frame_rate','25/1')
+    if fps in ('0/0','0/1'): fps='25/1'
+    image = Image.new('RGB',(w,h),'black'); draw=ImageDraw.Draw(image)
+    lines=['Подпишись,','чтобы быть в курсе','всех новостей!']
+    def outro_font(size, weight):
+        for path in ('Montserrat-SemiBold.ttf' if weight==600 else 'Montserrat-Medium.ttf', 'Montserrat-Variable.ttf'):
+            try:
+                f=ImageFont.truetype(path,size)
+                if path.endswith('Variable.ttf'): f.set_variation_by_axes([weight])
+                return f
+            except Exception: pass
+        return load_font('Inter-Regular.ttf',size)
+    for size in range(max(1,int(min(w,h)*.085)),0,-1):
+        fonts=[outro_font(size,600),outro_font(max(1,int(size*.66)),500),outro_font(max(1,int(size*.66)),500)]
+        boxes=[draw.textbbox((0,0),line,font=f) for line,f in zip(lines,fonts)]
+        if max(b[2]-b[0] for b in boxes)<=w*.76: break
+    gaps=[int(size*.42),int(size*.22)]
+    total=sum(b[3]-b[1] for b in boxes)+sum(gaps)
+    y=(h-total)/2
+    for i,(line,b,f) in enumerate(zip(lines,boxes,fonts)):
+        draw.text(((w-(b[2]-b[0]))/2-b[0],y-b[1]),line,font=f,fill='white')
+        y+=b[3]-b[1]+(gaps[i] if i<2 else 0)
+    png=os.path.join(folder,'outro.png'); image.save(png)
+    audio=any(x['codec_type']=='audio' for x in info['streams'])
+    vf=f"[0:v]fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];[1:v]fps={fps},setsar=1,format=yuv420p,zoompan=z='min(1.025,1+on*0.002)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},fade=t=in:st=0:d=0.4,trim=duration=2,setpts=PTS-STARTPTS[v1]"
+    if audio:
+        vf+=f';[0:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration},asetpts=PTS-STARTPTS[a0];anullsrc=r=48000:cl=stereo,atrim=duration=2[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]'
+    else: vf+=';[v0][v1]concat=n=2:v=1:a=0[v]'
+    for attempt in range(3):
+        bitrate=int(45_000_000*8*.92/(duration+2)*(.72**attempt))-128000
+        if bitrate<20000: raise ValueError('Видео слишком длинное для лимита Telegram')
+        cmd=['ffmpeg','-nostdin','-v','error','-y','-i',src,'-loop','1','-framerate',fps,'-t','2','-i',png,'-filter_complex_threads','1','-filter_complex',vf,'-map','[v]']
+        if audio: cmd+=['-map','[a]','-c:a','aac','-b:a','128k']
+        cmd+=['-c:v','libx264','-threads','2','-preset','veryfast','-crf',str(20+attempt*4),'-maxrate',str(bitrate),'-bufsize',str(bitrate*2),'-pix_fmt','yuv420p','-movflags','+faststart',dst]
+        subprocess.run(cmd,check=True,timeout=3600,capture_output=True)
+        if os.path.getsize(dst)<=49_000_000: return w,h
+    raise ValueError('Не удалось уложить результат в лимит Telegram')
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith('outro:'))
+def on_outro(c):
+    safe_answer_callback_query(c.id)
+    token=c.data.split(':',1)[1]
+    if not _outro_slot.acquire(blocking=False):
+        send_message_with_retry(c.message.chat.id,'Концовка уже обрабатывается. Попробуйте чуть позже.'); return
+    with _outro_lock:
+        job=_outro_jobs.get(token)
+        if job and job[1]==c.message.chat.id and c.from_user.id==job[1]: _outro_jobs.pop(token)
+        else: job=None
+    if not job:
+        _outro_slot.release(); send_message_with_retry(c.message.chat.id,'Видео больше не сохранено. Обработайте его заново.'); return
+    def worker():
+        folder,chat,caption,entities,_=job
+        try:
+            send_message_with_retry(chat,'⏳ Добавляю концовку…')
+            dst=os.path.join(folder,'final.mp4')
+            w,h=_outro_render(os.path.join(folder,'source.mp4'),dst,folder)
+            with open(dst,'rb') as f:
+                _outro_send(chat,f,caption=caption,caption_entities=entities,width=w,height=h,supports_streaming=True,timeout=180)
+        except Exception:
+            logger.exception('Outro failed'); send_message_with_retry(chat,'Не удалось добавить концовку. Исходное видео осталось в чате.')
+        finally:
+            shutil.rmtree(folder,ignore_errors=True); _outro_slot.release()
+    threading.Thread(target=worker,daemon=True).start()
+
+bot.send_video = _outro_video_wrapper
+bot.send_media_group = _outro_group_wrapper
+
+
 if __name__ == "__main__":
     logger.info("Starting bot...")
     try:
