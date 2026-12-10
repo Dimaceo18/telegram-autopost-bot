@@ -262,11 +262,9 @@ def template_kb():
         InlineKeyboardButton("📰 МН", callback_data="tpl:MN"),
         InlineKeyboardButton("🚨 ЧП ВМ", callback_data="tpl:CHP"),
         InlineKeyboardButton("✨ АМ", callback_data="tpl:AM"),
-        InlineKeyboardButton("🆕 АМ 2", callback_data="tpl:AM2"),
+        InlineKeyboardButton("3 для рекламы", callback_data="tpl:ADS3"),
         InlineKeyboardButton("📱 Сторис ФДР", callback_data="tpl:FDR_STORY"),
         InlineKeyboardButton("💜 Пост ФДР", callback_data="tpl:FDR_POST"),
-        InlineKeyboardButton("📱 МН ТГ", callback_data="tpl:MN_TG"),
-        InlineKeyboardButton("🆕 МН 2", callback_data="tpl:MN2"),
         InlineKeyboardButton("💧 Водяной знак", callback_data="tpl:watermark")
     )
     return kb
@@ -6212,6 +6210,46 @@ def video_template_preview(uid, chat_id, watermark=None):
         try: safe_delete_message(chat_id, status.message_id)
         except Exception: pass
 
+def _ads3_render(uid, chat_id, st):
+    originals = _short_news_media(st)
+    if not originals or not st.get("title"):
+        return
+    st["step"] = "ads3_processing"
+    status = bot.send_message(chat_id, "⏳ Готовлю три оформления для рекламы…")
+    failures = []
+    try:
+        for tpl, label in (("MN", "МН"), ("CHP", "ЧП ВМ"), ("AM", "АМ")):
+            send_message_with_retry(chat_id, f"🎨 {label}")
+            for index, (kind, value) in enumerate(originals, 1):
+                try:
+                    position = TEXT_POSITION_TOP if tpl == "AM" else st.get("text_position", "top")
+                    if kind == "photo":
+                        raw = tg_file_bytes(value) if isinstance(value, str) else value
+                        card = make_card(raw, st["title"], tpl, text_position=position,
+                                         bold_phrase=st.get("bold_phrase", ""), am_lines=3 if tpl == "AM" else None)
+                        sent = send_photo_with_retry(chat_id, card, caption=label)
+                    elif kind == "video":
+                        file_id = value.get("file_id") if isinstance(value, dict) else value
+                        job = dict(st, template=tpl, text_position=position, photo_bytes=None,
+                                   video_file_id=file_id, am_lines=3 if tpl == "AM" else None)
+                        data = render_template_video(job)
+                        sent = send_video_with_retry(chat_id, data, caption=label, width=TARGET_W, height=TARGET_H)
+                    else:
+                        raise ValueError("Неизвестный тип медиа")
+                    if not sent:
+                        raise RuntimeError("Telegram не принял файл")
+                except Exception:
+                    logger.exception("ADS3 failed: %s media %s", tpl, index)
+                    failures.append(f"{label}, файл {index}")
+        if user_state.get(uid) is st:
+            st["step"] = "waiting_template"
+            send_message_with_retry(chat_id, "⚠️ Не удалось оформить: " + ", ".join(failures) if failures else "✅ Все три оформления готовы!", reply_markup=template_kb())
+    finally:
+        if user_state.get(uid) is st and st.get("step") == "ads3_processing":
+            st["step"] = "waiting_template"
+        safe_delete_message(chat_id, status.message_id)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("tpl:"))
 def on_tpl(c):
     uid = c.from_user.id
@@ -6219,6 +6257,19 @@ def on_tpl(c):
     tpl = parts[1]
     st = user_state.get(uid) or {}
     
+    if tpl in ("AM2", "MN_TG", "MN2"):
+        safe_answer_callback_query(c.id, "Шаблон больше недоступен")
+        send_message_with_retry(c.message.chat.id, "Выбери актуальный шаблон:", reply_markup=template_kb())
+        return
+    if tpl == "ADS3":
+        st["template"] = tpl
+        st["step"] = "waiting_ads3_position"
+        user_state[uid] = st
+        safe_answer_callback_query(c.id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
+        send_message_with_retry(c.message.chat.id, "3 для рекламы. Где разместить текст МН и ЧП ВМ? (АМ всегда сверху)", reply_markup=text_position_kb())
+        return
+
     if tpl == "watermark":
         st["step"] = "waiting_watermark_type"
         user_state[uid] = st
@@ -6379,6 +6430,22 @@ def on_text_position(c):
     parts = c.data.split(":", 1)
     position = parts[1]
     st = user_state.get(uid) or {}
+    if st.get("template") == "ADS3":
+        if st.get("step") != "waiting_ads3_position" or position not in ("top", "bottom"):
+            safe_answer_callback_query(c.id, "Меню устарело")
+            return
+        st["text_position"] = position
+        safe_answer_callback_query(c.id)
+        safe_delete_message(c.message.chat.id, c.message.message_id)
+        if not _short_news_media(st):
+            st["step"] = "waiting_photo"
+            send_message_with_retry(c.message.chat.id, "Пришли фото или видео, затем выбери 3 для рекламы.")
+        elif not st.get("title"):
+            st["step"] = "waiting_title"
+            send_message_with_retry(c.message.chat.id, "Пришли заголовок.")
+        else:
+            _ads3_render(uid, c.message.chat.id, st)
+        return
     st["text_position"] = position
     position_text = "сверху" if position == "top" else "снизу"
     
@@ -7381,6 +7448,9 @@ def on_text(message):
         st["card_bytes"] = None
         st.pop("designed_video_id", None)
         
+        if st.get("template") == "ADS3" and _short_news_media(st) and st.get("text_position") in ("top", "bottom"):
+            _ads3_render(uid, message.chat.id, st)
+            return
         st["step"] = "waiting_template"
         user_state[uid] = st
         
