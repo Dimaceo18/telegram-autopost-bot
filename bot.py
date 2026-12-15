@@ -8885,6 +8885,7 @@ def _insta_generate_story_insta (photo_path ,title ,content ,theme ="dark",reser
 
 
 import textwrap
+_fc_W, _fc_H = 1080, 1920
 _fc_PHOTO_TOP = 0
 _fc_PHOTO_HEIGHT = 900
 _fc_PHOTO_WIDTH = _fc_W
