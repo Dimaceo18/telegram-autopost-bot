@@ -625,6 +625,7 @@ def download_fonts():
         "CaviarDreams_Bold.ttf": "https://github.com/paullang/evil-icons/raw/master/assets/fonts/CaviarDreams_Bold.ttf",
         "Montserrat-Black.ttf": "https://github.com/google/fonts/raw/main/ofl/montserrat/Montserrat-Black.ttf",
         "IntroInline.ttf": "https://github.com/paullang/evil-icons/raw/master/assets/fonts/IntroInline.ttf",
+        "Inter-Variable.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
         "Inter-ExtraBold.ttf": "https://github.com/rsms/inter/raw/master/docs/fonts/Inter-ExtraBold.otf",
         "Inter-Regular.ttf": "https://github.com/rsms/inter/raw/master/docs/fonts/Inter-Regular.otf",
     }
@@ -1613,50 +1614,24 @@ def make_card_am2(photo_bytes: bytes, title_text: str, text_position: str = TEXT
 
 def make_card_fdr_story(photo_bytes: bytes, title: str, body_text: str) -> BytesIO:
     ensure_fonts()
-    clean_title = strip_html_tags(title)
-    clean_title = clean_title_for_card(clean_title)
-    clean_body = strip_html_tags(body_text)
-    clean_body = clean_markdown(clean_body)
-    
-    canvas = Image.new("RGB", (STORY_W, STORY_H), (0, 0, 0))
+    from PIL import ImageOps
+    canvas = Image.new('RGB', (720, 1280), 'white')
     draw = ImageDraw.Draw(canvas)
-    photo_h = 410
-    header_h = 220
-    photo = Image.open(BytesIO(photo_bytes)).convert("RGB")
-    def fit_cover(im: Image.Image, target_w: int, target_h: int) -> Image.Image:
-        src_w, src_h = im.size
-        scale = max(target_w / src_w, target_h / src_h)
-        nw, nh = int(src_w * scale), int(src_h * scale)
-        resized = im.resize((nw, nh), Image.LANCZOS)
-        left = max(0, (nw - target_w) // 2)
-        top = max(0, (nh - target_h) // 2)
-        return resized.crop((left, top, left + target_w, top + target_h))
-    story_photo = fit_cover(photo, STORY_W, photo_h)
-    canvas.paste(story_photo, (0, 0))
-    purple_color = (122, 58, 240)
-    canvas.paste(Image.new("RGB", (STORY_W, header_h), purple_color), (0, photo_h))
-    draw.rectangle([0, photo_h + header_h, STORY_W, STORY_H], fill=(0, 0, 0))
-    padding = 34
-    header_box = (padding, photo_h + padding, STORY_W - padding, photo_h + header_h - padding)
-    body_box = (padding, photo_h + header_h + padding, STORY_W - padding, STORY_H - padding)
-    title_font, title_gap, title_paragraph_gap = _fit_story_text(
-        draw, clean_title, header_box, min_size=28, max_size=54,
-        line_gap_ratio=0.08, paragraph_gap_ratio=0.18
-    )
-    _draw_story_text(draw, clean_title, header_box, title_font, fill=(255, 255, 255),
-                     align="center", valign="center", line_gap=title_gap,
-                     paragraph_gap_extra=title_paragraph_gap)
-    body_font, body_gap, body_paragraph_gap = _fit_story_text(
-        draw, clean_body, body_box, min_size=14, max_size=30,
-        line_gap_ratio=0.10, paragraph_gap_ratio=0.32
-    )
-    _draw_story_text(draw, clean_body, body_box, body_font, fill=(255, 255, 255),
-                     align="left", valign="top", line_gap=body_gap,
-                     paragraph_gap_extra=body_paragraph_gap)
+    with Image.open(BytesIO(photo_bytes)) as photo:
+        canvas.paste(ImageOps.fit(photo.convert('RGB'), (720, 550)), (0, 310))
+    for text, box, lo, hi, color in [
+        (title, (35, 30, 685, 280), 25, 55, (122, 58, 240)),
+        (body_text, (35, 890, 685, 1240), 14, 30, (0, 0, 0)),
+    ]:
+        clean = strip_html_tags(text or '')
+        font, gap, para = _fit_story_text(draw, clean, box, lo, hi)
+        _draw_story_text(draw, clean, box, font, fill=color, align='center',
+                         valign='center', line_gap=gap, paragraph_gap_extra=para)
     out = BytesIO()
-    canvas.save(out, format="JPEG", quality=92, optimize=True)
+    canvas.save(out, 'JPEG', quality=92)
     out.seek(0)
     return out
+
 
 def make_card_fdr_post(photo_bytes: bytes, title_text: str, highlight_phrase: str) -> BytesIO:
     ensure_fonts()
@@ -6365,7 +6340,7 @@ def render_template_video(st, watermark=None):
     # Use the actual photo renderer for every video frame, not an inferred overlay.
     tpl = st.get("template", "MN")
     w, h = (STORY_W, STORY_H) if tpl == "FDR_STORY" else (TARGET_W, TARGET_H)
-    vh = 410 if tpl == "FDR_STORY" else h
+    vh = 550 if tpl == "FDR_STORY" else h
     logger.info("VIDEO TEMPLATE v4 PHOTO PARITY: %s", tpl)
     with tempfile.TemporaryDirectory(prefix="template_video_") as tmp:
         src, dest = [os.path.join(tmp, n) for n in ("source.mp4", "result.mp4")]
@@ -8493,15 +8468,431 @@ def _all_frame(value):
         subprocess.run(['ffmpeg','-y','-v','error','-i',src,'-frames:v','1',dst],check=True,timeout=90,capture_output=True)
         with open(dst,'rb') as f: return f.read()
 
+import unicodedata
+
+_insta_FONT_PATHS =[
+"Inter-Black.ttf","Inter-Bold.ttf","Inter-Regular.ttf","Inter-Medium.ttf",
+"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+"arial.ttf"
+]
+
+_insta_IW, _insta_IH = 720, 1280
+
+_insta_I_PHOTO_TOP =0 
+
+_insta_I_PHOTO_HEIGHT =520 
+
+_insta_I_PHOTO_WIDTH =_insta_IW 
+
+_insta_I_PHOTO_LEFT =0 
+
+_insta_I_MARGIN_X =32 
+
+_insta_I_TITLE_TOP =_insta_I_PHOTO_HEIGHT +28 
+
+_insta_I_TITLE_FONT_MAX =54 
+
+_insta_I_TITLE_FONT_MIN =20 
+
+_insta_I_TITLE_PLATE_PAD_X =18 
+
+_insta_I_TITLE_PLATE_PAD_Y =10 
+
+_insta_I_TITLE_PLATE_RADIUS =16 
+
+_insta_I_TITLE_LINE_GAP =-1 
+
+_insta_I_TEXT_TOP_GAP =24 
+
+_insta_I_TEXT_FONT_MAX =30 
+
+_insta_I_TEXT_FONT_MIN =16 
+
+_insta_I_TEXT_LINE_GAP =6 
+
+_insta_I_TEXT_PARA_GAP =16 
+
+_insta_I_TEXT_BOTTOM_RESERVE_PCT =0.10 
+
+_insta_I_TITLE_THREE_LINE_MIN_SIZE =40 
+
+_insta_I_TITLE_BLOCK_MAX_H =300 
+
+def _insta_load_font (size ,weight ='regular'):
+    font_names ={
+    'black':["Inter-Black.ttf"]+_insta_FONT_PATHS ,
+    'bold':["Inter-Bold.ttf","Inter-Black.ttf"]+_insta_FONT_PATHS ,
+    'bold_text':["Inter-Bold.ttf","Inter-Black.ttf"]+_insta_FONT_PATHS ,
+    'medium':[_insta_FONT_PATHS [3 ],_insta_FONT_PATHS [1 ],_insta_FONT_PATHS [5 ]],
+    'regular':["Inter-Regular.ttf","Inter-Bold.ttf"]+_insta_FONT_PATHS [4 :]
+    }
+    paths =font_names .get (weight ,["Inter-Regular.ttf","Inter-Bold.ttf"]+_insta_FONT_PATHS [4 :])
+    preferred = paths[:1] if weight == 'black' else paths[:2]
+    for path in preferred:
+        try: return ImageFont.truetype(path, size)
+        except OSError: pass
+    try:
+        f = ImageFont.truetype('Inter-Variable.ttf', size)
+        f.set_variation_by_axes([14, {'black':900,'bold':700,'bold_text':700,'medium':500,'regular':400}.get(weight,400)])
+        return f
+    except Exception: pass
+    for path in paths :
+        try :
+            if os .path .exists (path ):
+                return ImageFont .truetype (path ,size )
+        except Exception :
+            continue 
+    logging .warning (f"⚠️ Шрифт не найден (weight={weight }, size={size })")
+    return ImageFont .load_default ()
+
+def _insta_remove_emojis (text :str )->str :
+    if not text :
+        return text 
+    out =[]
+    for ch in text :
+        code =ord (ch )
+        if (0x1F300 <=code <=0x1FAFF or 0x1F000 <=code <=0x1F2FF or 
+        0x2600 <=code <=0x27BF or 0x2B00 <=code <=0x2BFF or 
+        0xFE00 <=code <=0xFE0F or 0x1F1E6 <=code <=0x1F1FF or 
+        0xE0020 <=code <=0xE007F ):
+            continue 
+        if unicodedata .category (ch )=='So':
+            continue 
+        out .append (ch )
+    cleaned =''.join (out )
+    cleaned =re .sub (r'\s+([,.!?;:…»)])',r'\1',cleaned )
+    cleaned =re .sub (r'[ \t]{2,}',' ',cleaned )
+    cleaned ='\n'.join (line .strip ()for line in cleaned .split ('\n'))
+    cleaned =re .sub (r'\n{3,}','\n\n',cleaned )
+    return cleaned .strip ()
+
+_insta_LIST_ITEM_RE =re .compile (
+r'^\s*(?:'
+r'\d{1,3}[.)]\s+'
+r'|[•●○◦▪▫■□►▶➤➢✓✔]\s+'
+r'|[-–—*]\s+'
+r')'
+)
+
+def _insta_is_list_item (line :str )->bool :
+    return bool (_insta_LIST_ITEM_RE .match (line ))
+
+def _insta_normalize_lists (text :str )->str :
+    if not text :
+        return text 
+    lines =text .split ('\n')
+    out =[]
+    prev_was_list =False 
+    pending_blank =0 
+
+    for raw in lines :
+        line =raw .rstrip ()
+        stripped =line .strip ()
+
+        if not stripped :
+            pending_blank +=1 
+            continue 
+
+        cur_is_list =_insta_is_list_item (stripped )
+
+        if pending_blank >0 :
+            if prev_was_list and cur_is_list :
+                pass 
+            else :
+                if out :
+                    out .append ('')
+            pending_blank =0 
+
+        out .append (line )
+        prev_was_list =cur_is_list 
+
+    return '\n'.join (out ).strip ()
+
+def _insta_apply_photo_effect (image :Image .Image )->Image .Image :
+    if image .mode !='RGB':
+        image =image .convert ('RGB')
+    image =ImageEnhance .Color (image ).enhance (1.05 )
+    pixels =list (image .getdata ())
+    noisy =[]
+    for (r ,g ,b )in pixels :
+        noisy .append ((
+        max (0 ,min (255 ,r +random .randint (-12 ,12 ))),
+        max (0 ,min (255 ,g +random .randint (-12 ,12 ))),
+        max (0 ,min (255 ,b +random .randint (-12 ,12 ))),
+        ))
+    out =Image .new ('RGB',image .size )
+    out .putdata (noisy )
+    return out 
+
+def _insta_fit_photo (photo :Image .Image ,tw :int ,th :int )->Image .Image :
+    pr =photo .width /photo .height 
+    tr =tw /th 
+    if pr >tr :
+        nh =th 
+        nw =int (nh *pr )
+        photo =photo .resize ((nw ,nh ),Image .Resampling .LANCZOS )
+        left =(nw -tw )//2 
+        return photo .crop ((left ,0 ,left +tw ,nh ))
+    nw =tw 
+    nh =int (nw /pr )
+    photo =photo .resize ((nw ,nh ),Image .Resampling .LANCZOS )
+    top =(nh -th )//2 
+    return photo .crop ((0 ,top ,nw ,top +th ))
+
+def _insta_draw_rounded_rect_highres (draw ,box ,radius ,fill ):
+    x1 ,y1 ,x2 ,y2 =box 
+    r =min (radius ,(x2 -x1 )//2 ,(y2 -y1 )//2 )
+    if r <=0 :
+        draw .rectangle (box ,fill =fill )
+        return 
+    scale =4 
+    width ,height =(x2 -x1 )*scale ,(y2 -y1 )*scale 
+    if width <=0 or height <=0 :
+        return 
+    temp =Image .new ('RGBA',(width ,height ),(0 ,0 ,0 ,0 ))
+    ImageDraw .Draw (temp ).rounded_rectangle ([0 ,0 ,width -1 ,height -1 ],radius =r *scale ,fill =fill )
+    temp =temp .resize ((x2 -x1 ,y2 -y1 ),Image .Resampling .LANCZOS )
+    draw ._image .paste (temp ,(x1 ,y1 ),temp )
+
+def _insta_wrap_title_by_width (draw ,text ,font ,max_width ):
+    words =text .upper ().split ()
+    lines ,cur =[],[]
+    for word in words :
+        test =' '.join (cur +[word ])
+        bb =draw .textbbox ((0 ,0 ),test ,font =font )
+        if bb [2 ]-bb [0 ]<=max_width :
+            cur .append (word )
+        else :
+            if cur :
+                lines .append (' '.join (cur ))
+            cur =[word ]
+    if cur :
+        lines .append (' '.join (cur ))
+    return lines 
+
+def _insta_wrap_text_strict (draw ,text ,font ,max_width ):
+    words =text .split ()
+    lines ,cur =[],[]
+    for word in words :
+        test =' '.join (cur +[word ])
+        bb =draw .textbbox ((0 ,0 ),test ,font =font )
+        if bb [2 ]-bb [0 ]<=max_width :
+            cur .append (word )
+        else :
+            if cur :
+                lines .append (' '.join (cur ))
+            cur =[word ]
+    if cur :
+        lines .append (' '.join (cur ))
+    return lines 
+
+def _insta_split_content_blocks (content :str ):
+    if not content or content =="Текст отсутствует":
+        return [("para",["Текст отсутствует"])]
+
+    blocks =[]
+    cur_kind =None 
+    cur_lines =[]
+
+    for raw in content .split ('\n'):
+        line =raw .rstrip ()
+        if not line .strip ():
+            if cur_lines :
+                blocks .append ((cur_kind ,cur_lines ))
+                cur_lines =[]
+                cur_kind =None 
+            continue 
+
+        stripped =line .strip ()
+        is_list =_insta_is_list_item (stripped )
+        kind ="list"if is_list else "para"
+
+        if cur_kind is None :
+            cur_kind =kind 
+            cur_lines =[stripped ]
+        elif kind ==cur_kind :
+            cur_lines .append (stripped )
+        else :
+            blocks .append ((cur_kind ,cur_lines ))
+            cur_kind =kind 
+            cur_lines =[stripped ]
+
+    if cur_lines :
+        blocks .append ((cur_kind ,cur_lines ))
+
+    return blocks 
+
+def _insta_generate_story_insta (photo_path ,title ,content ,theme ="dark",reserve_link =True ,raised =False ):
+    photo_height =_insta_I_PHOTO_HEIGHT -(round (_insta_IH *0.05 )if raised else 0 )
+    if theme =="dark":
+        bg_color ,text_color ,plate_color ,title_text_color ='black','white','white','black'
+        placeholder_bg ,placeholder_outline ,placeholder_text ='#111111','#333333','#666666'
+    else :
+        bg_color ,text_color ,plate_color ,title_text_color ='white','black','black','white'
+        placeholder_bg ,placeholder_outline ,placeholder_text ='#f0f0f0','#cccccc','#999999'
+
+    canvas =Image .new ('RGB',(_insta_IW ,_insta_IH ),color =bg_color )
+    draw =ImageDraw .Draw (canvas )
+
+    try :
+        if photo_path and os .path .exists (photo_path ):
+            photo =Image .open (photo_path ).convert ("RGB")
+            photo =_insta_fit_photo (photo ,_insta_I_PHOTO_WIDTH ,photo_height )
+            photo =_insta_apply_photo_effect (photo )
+            canvas .paste (photo ,(_insta_I_PHOTO_LEFT ,_insta_I_PHOTO_TOP ))
+        else :
+            raise FileNotFoundError (photo_path )
+    except Exception as e :
+        logging .error (f"❌ Фото: {e }")
+        draw .rectangle ([_insta_I_PHOTO_LEFT ,_insta_I_PHOTO_TOP ,_insta_I_PHOTO_LEFT +_insta_I_PHOTO_WIDTH ,_insta_I_PHOTO_TOP +photo_height ],
+        fill =placeholder_bg ,outline =placeholder_outline ,width =2 )
+        draw .text ((_insta_IW //2 -50 ,photo_height //2 -10 ),"📷 ФОТО",
+        font =_insta_load_font (28 ,'black'),fill =placeholder_text )
+
+    max_width =_insta_IW -2 *_insta_I_MARGIN_X 
+
+    # ========== 1) Пытаемся уложить заголовок в 3 строки ==========
+    title_font_size ,title_lines =None ,[]
+    for size in range (_insta_I_TITLE_FONT_MAX ,_insta_I_TITLE_THREE_LINE_MIN_SIZE -1 ,-1 ):
+        tf =_insta_load_font (size ,'black')
+        lines =_insta_wrap_title_by_width (draw ,title ,tf ,max_width -2 *_insta_I_TITLE_PLATE_PAD_X )
+        lb =draw .textbbox ((0 ,0 ),"A",font =tf )
+        lh =lb [3 ]-lb [1 ]
+        plate_h =lh +2 *_insta_I_TITLE_PLATE_PAD_Y 
+        total_h =len (lines )*plate_h +(len (lines )-1 )*_insta_I_TITLE_LINE_GAP 
+        if len (lines )<=3 and total_h <=_insta_I_TITLE_BLOCK_MAX_H :
+            title_font_size ,title_lines =size ,lines 
+            break 
+
+            # ========== 2) Если в 3 строки не влезло — разрешаем 4 строки ==========
+    if not title_lines :
+        for size in range (_insta_I_TITLE_FONT_MAX ,_insta_I_TITLE_FONT_MIN -1 ,-1 ):
+            tf =_insta_load_font (size ,'black')
+            lines =_insta_wrap_title_by_width (draw ,title ,tf ,max_width -2 *_insta_I_TITLE_PLATE_PAD_X )
+            lb =draw .textbbox ((0 ,0 ),"A",font =tf )
+            lh =lb [3 ]-lb [1 ]
+            plate_h =lh +2 *_insta_I_TITLE_PLATE_PAD_Y 
+            total_h =len (lines )*plate_h +(len (lines )-1 )*_insta_I_TITLE_LINE_GAP 
+            if len (lines )<=4 and total_h <=_insta_I_TITLE_BLOCK_MAX_H :
+                title_font_size ,title_lines =size ,lines 
+                break 
+
+                # ========== 3) Фолбэк — минимальный шрифт ==========
+    if not title_lines :
+        tf =_insta_load_font (_insta_I_TITLE_FONT_MIN ,'black')
+        title_lines =_insta_wrap_title_by_width (draw ,title ,tf ,max_width -2 *_insta_I_TITLE_PLATE_PAD_X )
+        title_font_size =_insta_I_TITLE_FONT_MIN 
+
+    title_font =_insta_load_font (title_font_size ,'black')
+    lb =draw .textbbox ((0 ,0 ),"A",font =title_font )
+    lh =lb [3 ]-lb [1 ]
+    plate_h =lh +2 *_insta_I_TITLE_PLATE_PAD_Y 
+    cur_y =_insta_I_TITLE_TOP -(_insta_I_PHOTO_HEIGHT -photo_height )
+    max_plate_w =0 
+
+    for line in title_lines :
+        wb =draw .textbbox ((0 ,0 ),line ,font =title_font )
+        line_w =wb [2 ]-wb [0 ]
+        plate_w =line_w +2 *_insta_I_TITLE_PLATE_PAD_X 
+        max_plate_w =max (max_plate_w ,plate_w )
+        x1 ,y1 =_insta_I_MARGIN_X ,cur_y 
+        x2 ,y2 =x1 +plate_w ,y1 +plate_h 
+        _insta_draw_rounded_rect_highres (draw ,[x1 ,y1 ,x2 ,y2 ],_insta_I_TITLE_PLATE_RADIUS ,plate_color )
+        draw .text ((x1 +plate_w /2 ,y1 +plate_h /2 ),line ,font =title_font ,fill =title_text_color ,anchor ="mm")
+        cur_y =y2 +_insta_I_TITLE_LINE_GAP 
+
+        # ========== Основной текст с резервом 10% снизу под ссылку ==========
+    text_y =cur_y +_insta_I_TEXT_TOP_GAP 
+    bottom_reserve =int (_insta_IH *_insta_I_TEXT_BOTTOM_RESERVE_PCT )if reserve_link else 8 
+    available_h =_insta_IH -text_y -bottom_reserve 
+    if available_h <60 :
+        available_h =60 
+    text_line_max_width =max_plate_w -4 
+
+    blocks =_insta_split_content_blocks (content )
+
+    def measure_blocks (tf ,sh ):
+        total =0 
+        tmp =[]
+        for kind ,raw_lines in blocks :
+            if kind =="list":
+                wrapped =[]
+                for i ,ln in enumerate (raw_lines ):
+                    ls =_insta_wrap_text_strict (draw ,ln .upper (),tf ,text_line_max_width )
+                    wrapped .append (ls )
+                    total +=len (ls )*(sh +_insta_I_TEXT_LINE_GAP )
+                    if i <len (raw_lines )-1 :
+                        total +=_insta_I_TEXT_LINE_GAP 
+                tmp .append (("list",wrapped ))
+                total +=_insta_I_TEXT_PARA_GAP 
+            else :
+                wrapped =[]
+                for ln in raw_lines :
+                    ls =_insta_wrap_text_strict (draw ,ln .upper (),tf ,text_line_max_width )
+                    wrapped .append (ls )
+                    total +=len (ls )*(sh +_insta_I_TEXT_LINE_GAP )
+                tmp .append (("para",wrapped ))
+                total +=_insta_I_TEXT_PARA_GAP 
+        return total ,tmp 
+
+        # Заголовок всегда должен быть крупнее основного текста:
+        # ограничиваем верхнюю границу шрифта текста так,
+        # чтобы он был минимум на 2pt меньше заголовка.
+    text_font_max_allowed =max (_insta_I_TEXT_FONT_MIN ,title_font_size -2 )
+    text_font_start =min (36 if raised else _insta_I_TEXT_FONT_MAX ,text_font_max_allowed )
+
+    text_font_size ,wrapped_blocks =text_font_start ,[]
+    for size in range (text_font_start ,_insta_I_TEXT_FONT_MIN -1 ,-1 ):
+        tf =_insta_load_font (size ,'bold_text')
+        sb =draw .textbbox ((0 ,0 ),"A",font =tf )
+        sh =sb [3 ]-sb [1 ]
+        total_h ,tmp =measure_blocks (tf ,sh )
+        if total_h <=available_h :
+            text_font_size ,wrapped_blocks =size ,tmp 
+            break 
+    if not wrapped_blocks :
+        tf =_insta_load_font (_insta_I_TEXT_FONT_MIN ,'bold_text')
+        sb =draw .textbbox ((0 ,0 ),"A",font =tf )
+        sh =sb [3 ]-sb [1 ]
+        _ ,wrapped_blocks =measure_blocks (tf ,sh )
+        text_font_size =_insta_I_TEXT_FONT_MIN 
+
+    text_font =_insta_load_font (text_font_size ,'bold_text')
+    sb =draw .textbbox ((0 ,0 ),"A",font =text_font )
+    sh =sb [3 ]-sb [1 ]
+    pos_y =text_y 
+
+    for kind ,wrapped in wrapped_blocks :
+        if kind =="list":
+            for i ,ls in enumerate (wrapped ):
+                for line in ls :
+                    draw .text ((_insta_I_MARGIN_X ,pos_y ),line ,font =text_font ,fill =text_color )
+                    pos_y +=sh +_insta_I_TEXT_LINE_GAP 
+                if i <len (wrapped )-1 :
+                    pos_y +=_insta_I_TEXT_LINE_GAP 
+            pos_y +=_insta_I_TEXT_PARA_GAP 
+        else :
+            for ls in wrapped :
+                for line in ls :
+                    draw .text ((_insta_I_MARGIN_X ,pos_y ),line ,font =text_font ,fill =text_color )
+                    pos_y +=sh +_insta_I_TEXT_LINE_GAP 
+            pos_y +=_insta_I_TEXT_PARA_GAP 
+
+    return canvas 
+
 def _all_story(raw, title, body, white):
-    bg=(255,255,255) if white else (0,0,0); fg=(0,0,0) if white else (255,255,255)
-    im=Image.new('RGB',(720,1280),bg); draw=ImageDraw.Draw(im)
-    from PIL import ImageOps
-    with Image.open(BytesIO(raw)) as photo: im.paste(ImageOps.fit(photo.convert('RGB'),(720,550)),(0,310))
-    for text,box,lo,hi in [(title,(35,30,685,280),25,55),(body,(35,890,685,1240),14,30)]:
-        f,g,p=_fit_story_text(draw,strip_html_tags(text),box,lo,hi)
-        _draw_story_text(draw,strip_html_tags(text),box,f,fill=fg,align='center',valign='center',line_gap=g,paragraph_gap_extra=p)
-    out=BytesIO(); im.save(out,'JPEG',quality=92); return out.getvalue()
+    with tempfile.TemporaryDirectory(prefix="insta_story_") as d:
+        path=os.path.join(d,"photo.jpg")
+        with open(path,"wb") as f: f.write(raw)
+        result=_insta_generate_story_insta(path, _insta_remove_emojis(strip_html_tags(title)), _insta_normalize_lists(_insta_remove_emojis(strip_html_tags(body))), theme="light" if white else "dark", reserve_link=True)
+        if isinstance(result, Image.Image):
+            im=result
+        else:
+            try:
+                with Image.open(result) as opened: im=opened.copy()
+            finally: os.remove(result)
+        out=BytesIO(); im.save(out,"JPEG",quality=95); return out.getvalue()
 
 async def _all_seo(text):
     if not DEEPSEEK_API_KEY: raise RuntimeError('DeepSeek не настроен')
@@ -8531,9 +8922,29 @@ def _all_worker(token,job,keys):
                 if k in ('news','seo'):
                     text=asyncio.run(process_short_news(job['text']) if k=='news' else _all_seo(job['text']))
                     if k=='news': text=html.unescape(strip_html_tags(text))
-                    for offset in range(0,len(text),3500):
-                        if not send_message_with_retry(chat,text[offset:offset+3500]): raise RuntimeError('Send failed')
                     records.append((k+'.txt',text.encode()))
+                    remaining=text
+                    if k=='seo' and job['media']:
+                        kind,value=next((x for x in job['media'] if x[0]=='photo'),job['media'][0])
+                        if isinstance(value,dict): value=value['file_id']
+                        try:
+                            raw=_all_frame(value) if kind=='video' else (tg_file_bytes(value) if isinstance(value,str) else value)
+                            # Telegram photo captions are limited; preserve the complete article.
+                            cut=len(text) if len(text.encode('utf-16-le'))//2<=950 else 0
+                            if not cut:
+                                cut=text.rfind('\n',0,900)
+                                if cut<=0: cut=text.rfind(' ',0,900)
+                                if cut<=0: cut=900
+                                while len(text[:cut].encode('utf-16-le'))//2>950: cut-=1
+                            sent=bot.send_photo(chat,BytesIO(raw),caption=text[:cut],parse_mode=None,timeout=120)
+                            if not sent: raise RuntimeError('Photo send failed')
+                            records.append(('seo_photo.jpg',sent.photo[-1].file_id))
+                            remaining=text[cut:].lstrip()
+                        except Exception:
+                            logger.exception('SEO photo failed')
+                            send_message_with_retry(chat,'⚠️ Не удалось приложить фото к статье.')
+                    for offset in range(0,len(remaining),3500):
+                        if not send_message_with_retry(chat,remaining[offset:offset+3500]): raise RuntimeError('Send failed')
                 else:
                     media=job['media'] if k in ('MN','CHP','AM') else ([next(x for x in job['media'] if x[0]=='video')] if k=='cover' else job['media'][:1])
                     for n,(kind,value) in enumerate(media,1):
