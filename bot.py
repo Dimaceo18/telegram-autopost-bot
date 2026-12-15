@@ -187,6 +187,32 @@ AUDIO_URLS = {
 # =========================
 bot = telebot.TeleBot(TOKEN)
 
+# Fail closed: only explicitly configured Telegram numeric user IDs.
+_ALLOWED_IDS = set()
+for _key in ('ADMIN_ID', 'ADMIN_CHAT_ID', 'ADMIN_IDS', 'ALLOWED_USER_IDS', 'ALLOWED_USERS', 'ADDITIONAL_USER_IDS', 'ADDITIONAL_ADMIN_IDS', 'OWNER_ID'):
+    for _part in re.split(r'[,;\s]+', os.getenv(_key, '').strip()):
+        if _part.isdecimal() and int(_part) > 0:
+            _ALLOWED_IDS.add(int(_part))
+if not _ALLOWED_IDS:
+    logger.warning('No allowed Telegram IDs configured; access is closed')
+_original_process_updates = bot.process_new_updates
+def _restricted_updates(updates):
+    accepted = []
+    for update in updates:
+        event = getattr(update, 'message', None) or getattr(update, 'callback_query', None)
+        actor = getattr(event, 'from_user', None)
+        chat = getattr(getattr(event, 'message', event), 'chat', None)
+        if actor and actor.id in _ALLOWED_IDS and chat and chat.type == 'private':
+            accepted.append(update)
+        elif getattr(update, 'callback_query', None):
+            try: bot.answer_callback_query(update.callback_query.id, 'Доступ запрещён', show_alert=True)
+            except Exception: pass
+        elif event and chat and chat.type == 'private':
+            try: bot.send_message(chat.id, 'Доступ к боту закрыт.')
+            except Exception: pass
+    return _original_process_updates(accepted)
+bot.process_new_updates = _restricted_updates
+
 try:
     bot.remove_webhook()
     logger.info("Webhook removed")
@@ -366,6 +392,7 @@ def watermark_type_kb():
         InlineKeyboardButton("🖼️ ЛОГО MN", callback_data="watermark:logo_mn"),
         InlineKeyboardButton("◀️ Назад", callback_data="watermark:back")
     )
+    kb.add(InlineKeyboardButton("🎬 Добавить концовку", callback_data="watermark:outro"))
     kb.add(InlineKeyboardButton("❌ Отмена", callback_data="watermark:cancel"))
     return kb
 
@@ -3608,6 +3635,20 @@ def on_watermark_type(c):
     wm_type = c.data.split(":", 1)[1]
     st = user_state.get(uid) or {}
     
+    if wm_type == "outro":
+        safe_answer_callback_query(c.id)
+        file_id = st.get('designed_video_id') or st.get('video_file_id') or (st.get('video_info') or {}).get('file_id')
+        if not file_id:
+            videos = [v for kind, v in _short_news_media(st) if kind == 'video']
+            if len(videos) == 1: file_id = videos[0]
+        if isinstance(file_id, dict): file_id = file_id.get('file_id')
+        if file_id:
+            _start_manual_outro(uid, c.message.chat.id, file_id, st.get('original_text') or '')
+        else:
+            user_state[uid] = {'step': 'waiting_outro_video'}
+            send_message_with_retry(c.message.chat.id, '🎬 Отправь видео для добавления концовки.')
+        return
+
     if wm_type == "cancel":
         st.pop("step", None)
         user_state[uid] = st
@@ -7087,6 +7128,11 @@ def handle_converter(message):
 from documents import install as install_documents
 install_documents(bot, main_menu_kb, clear_state)
 
+@bot.message_handler(content_types=['video', 'document'], func=lambda m: (user_state.get(m.from_user.id) or {}).get('step') == 'waiting_outro_video' and (m.content_type == 'video' or (getattr(m.document, 'mime_type', '') or '').startswith('video/')))
+def on_manual_outro_video(message):
+    media = message.video if message.content_type == 'video' else message.document
+    _start_manual_outro(message.from_user.id, message.chat.id, media.file_id, message.caption or '', getattr(media, 'file_size', None))
+
 @bot.message_handler(content_types=["video", "document"], func=lambda m: (user_state.get(m.from_user.id) or {}).get("step") == "waiting_watermark_photo" and not (getattr(m, "forward_origin", None) or m.forward_from_chat or m.forward_from or getattr(m, "media_group_id", None) or m.caption) and (m.content_type == "video" or (getattr(m.document,"mime_type", "") or "").startswith("video/")))
 def on_waiting_watermark_video(message):
     st = user_state[message.from_user.id]
@@ -8275,8 +8321,33 @@ def on_outro(c):
             shutil.rmtree(folder,ignore_errors=True); _outro_slot.release()
     threading.Thread(target=worker,daemon=True).start()
 
-bot.send_video = _outro_video_wrapper
-bot.send_media_group = _outro_group_wrapper
+# Manual outro only: no global send hooks or automatic disk cache.
+def _start_manual_outro(uid, chat, file_id, caption='', size=None):
+    if uid not in _ALLOWED_IDS or uid != chat: return
+    if size and size > 20_000_000:
+        send_message_with_retry(chat, 'Видео больше 20 МБ. Сначала сожми его в конвертере до 15 МБ.')
+        return
+    if not _outro_slot.acquire(blocking=False):
+        send_message_with_retry(chat, 'Концовка уже обрабатывается. Попробуй чуть позже.')
+        return
+    clear_state(uid)
+    def worker():
+        try:
+            send_message_with_retry(chat, '⏳ Добавляю концовку…')
+            with tempfile.TemporaryDirectory(prefix='manual_outro_') as folder:
+                src = os.path.join(folder, 'source.mp4')
+                dst = os.path.join(folder, 'final.mp4')
+                with open(src, 'wb') as f: f.write(tg_file_bytes(file_id))
+                w, h = _outro_render(src, dst, folder)
+                with open(dst, 'rb') as f:
+                    _outro_send(chat, f, caption=caption[:1024] or '✅ Концовка добавлена', width=w, height=h, supports_streaming=True, timeout=180)
+        except Exception:
+            logger.exception('Manual outro failed')
+            send_message_with_retry(chat, 'Не удалось добавить концовку. Если видео больше 20 МБ, сожми его до 15 МБ через конвертер.')
+        finally:
+            _outro_slot.release()
+    threading.Thread(target=worker, daemon=True).start()
+
 
 
 if __name__ == "__main__":
