@@ -1613,25 +1613,25 @@ def make_card_am2(photo_bytes: bytes, title_text: str, text_position: str = TEXT
                              highlight_word, highlight_color, is_yellow)
 
 def make_card_fdr_story(photo_bytes: bytes, title: str, body_text: str) -> BytesIO:
-    ensure_fonts()
     from PIL import ImageOps
-    canvas = Image.new('RGB', (720, 1280), 'white')
+    canvas = Image.new('RGB', (720,1280), '#eee8fa')
     draw = ImageDraw.Draw(canvas)
+    draw.ellipse((260,1080,1100,1750), fill='#ded0fa')
+    draw.ellipse((-180,1190,850,1650), fill='#e5d9fa')
     with Image.open(BytesIO(photo_bytes)) as photo:
-        canvas.paste(ImageOps.fit(photo.convert('RGB'), (720, 550)), (0, 310))
-    for text, box, lo, hi, color in [
-        (title, (35, 30, 685, 280), 25, 55, (122, 58, 240)),
-        (body_text, (35, 890, 685, 1240), 14, 30, (0, 0, 0)),
-    ]:
-        clean = strip_html_tags(text or '')
-        font, gap, para = _fit_story_text(draw, clean, box, lo, hi)
-        _draw_story_text(draw, clean, box, font, fill=color, align='center',
-                         valign='center', line_gap=gap, paragraph_gap_extra=para)
-    out = BytesIO()
-    canvas.save(out, 'JPEG', quality=92)
-    out.seek(0)
-    return out
-
+        im=ImageOps.fit(photo.convert('RGB'), (664,520))
+    mask=Image.new('L',im.size); ImageDraw.Draw(mask).rounded_rectangle((0,0,663,519),radius=34,fill=255)
+    canvas.paste(im,(28,70),mask)
+    title=strip_html_tags(title or '')
+    body_text=strip_html_tags(body_text or '')
+    draw.rounded_rectangle((28,610,692,840),radius=34,fill='#6828df')
+    box=(60,630,660,820)
+    font,gap,para=_fit_story_text(draw,title,box,22,54)
+    _draw_story_text(draw,title,box,font,fill='white',align='left',valign='center',line_gap=gap,paragraph_gap_extra=para)
+    box=(60,865,660,1170)
+    font,gap,para=_fit_story_text(draw,body_text,box,14,35)
+    _draw_story_text(draw,body_text,box,font,fill='#211b30',align='left',valign='top',line_gap=gap,paragraph_gap_extra=para)
+    out=BytesIO(); canvas.save(out,'JPEG',quality=94); out.seek(0); return out
 
 def make_card_fdr_post(photo_bytes: bytes, title_text: str, highlight_phrase: str) -> BytesIO:
     ensure_fonts()
@@ -1723,6 +1723,8 @@ def make_card(photo_bytes: bytes, title_text: str, template: str, body_text: str
     if template == "AM2":
         return make_card_am2(photo_bytes, clean_title, text_position, date, place, rubric,
                             highlight_word, highlight_color, is_yellow)
+    if template == "FDR_CLASSIC":
+        return make_card_fdr_classic(photo_bytes, clean_title, body_text)
     if template == "FDR_STORY":
         return make_card_fdr_story(photo_bytes, clean_title, body_text)
     if template == "FDR_POST":
@@ -6339,8 +6341,8 @@ def has_design_video(st):
 def render_template_video(st, watermark=None):
     # Use the actual photo renderer for every video frame, not an inferred overlay.
     tpl = st.get("template", "MN")
-    w, h = (STORY_W, STORY_H) if tpl == "FDR_STORY" else (TARGET_W, TARGET_H)
-    vh = 550 if tpl == "FDR_STORY" else h
+    w, h = (STORY_W, STORY_H) if tpl in ("FDR_STORY", "FDR_CLASSIC") else (TARGET_W, TARGET_H)
+    vh = 564 if tpl == "FDR_STORY" else (600 if tpl == "FDR_CLASSIC" else h)
     logger.info("VIDEO TEMPLATE v4 PHOTO PARITY: %s", tpl)
     with tempfile.TemporaryDirectory(prefix="template_video_") as tmp:
         src, dest = [os.path.join(tmp, n) for n in ("source.mp4", "result.mp4")]
@@ -8423,7 +8425,7 @@ _all_jobs = {}
 _all_preferences = {}
 _all_lock = threading.RLock()
 _all_slot = threading.Lock()
-_all_labels = {'MN':'Пост МН','CHP':'Пост ЧП ВМ','AM':'Пост АМ','white':'Сторис Instagram (белая)','black':'Сторис Instagram (чёрная)','FDR_STORY':'Сторис Фидер','cover':'Обложка Reels','news':'Короткая новость','seo':'Статья Fider.by'}
+_all_labels = {'MN':'Пост МН','CHP':'Пост ЧП ВМ','AM':'Пост АМ','white':'Сторис Instagram (белая)','black':'Сторис Instagram (чёрная)','FDR_STORY':'Сторис Фидер · Digital','FDR_CLASSIC':'Сторис Фидер · белая','cover':'Обложка Reels','news':'Короткая новость','seo':'Статья Fider.by'}
 
 def _all_keyboard(token, job, done=False):
     kb=InlineKeyboardMarkup(row_width=1)
@@ -8881,6 +8883,184 @@ def _insta_generate_story_insta (photo_path ,title ,content ,theme ="dark",reser
 
     return canvas 
 
+
+import textwrap
+_fc_PHOTO_TOP = 0
+_fc_PHOTO_HEIGHT = 900
+_fc_PHOTO_WIDTH = _fc_W
+_fc_PHOTO_LEFT = 0
+_fc_RUBRIC_TOP = _fc_PHOTO_TOP + _fc_PHOTO_HEIGHT + 20
+_fc_RUBRIC_LEFT = 40
+_fc_RUBRIC_PADDING_X = 30
+_fc_RUBRIC_PADDING_Y = 12
+_fc_TITLE_TOP = _fc_PHOTO_TOP + _fc_PHOTO_HEIGHT + 90
+_fc_TITLE_MAX_WIDTH = _fc_W - 100
+_fc_TITLE_LINE_SPACING = 12
+_fc_LINE_TOP_OFFSET = 30
+_fc_LINE_HEIGHT = 8
+_fc_TEXT_TOP_OFFSET = 15
+def _fider_classic_canvas(title, content, rubric, highlight_words, theme, photo_path=None, transparent_top=False, reserve_link=True):
+    is_dark = (theme == "dark")
+    bg_color = 'black' if is_dark else 'white'
+    text_color = 'white' if is_dark else 'black'
+    placeholder_bg = '#1a1a1a' if is_dark else '#f0f0f0'
+    placeholder_outline = '#333333' if is_dark else '#cccccc'
+    placeholder_text = '#666666' if is_dark else '#999999'
+
+    mode = 'RGBA' if transparent_top else 'RGB'
+    canvas = Image.new(mode, (_fc_W, _fc_H), (0, 0, 0, 0) if transparent_top else bg_color)
+    draw = ImageDraw.Draw(canvas)
+
+    if not transparent_top:
+        try:
+            if isinstance(photo_path, Image.Image):
+                photo = _insta_fit_photo(photo_path.convert("RGB"), _fc_PHOTO_WIDTH, _fc_PHOTO_HEIGHT)
+                canvas.paste(photo, (_fc_PHOTO_LEFT, _fc_PHOTO_TOP))
+            elif photo_path and os.path.exists(photo_path):
+                photo = Image.open(photo_path).convert("RGB")
+                photo = _insta_fit_photo(photo, _fc_PHOTO_WIDTH, _fc_PHOTO_HEIGHT)
+                photo = _insta_apply_photo_effect(photo)
+                canvas.paste(photo, (_fc_PHOTO_LEFT, _fc_PHOTO_TOP))
+            else:
+                raise FileNotFoundError(photo_path)
+        except Exception as e:
+            logging.debug(f"Фото отсутствует в макете видео: {e}") if transparent_top else logging.error(f"❌ Фото: {e}")
+            draw.rectangle([_fc_PHOTO_LEFT, _fc_PHOTO_TOP, _fc_PHOTO_LEFT + _fc_PHOTO_WIDTH, _fc_PHOTO_TOP + _fc_PHOTO_HEIGHT],
+                           fill=placeholder_bg, outline=placeholder_outline, width=2)
+            draw.text((_fc_W // 2 - 60, _fc_PHOTO_TOP + _fc_PHOTO_HEIGHT // 2 - 10),
+                      "📷 ФОТО", font=_insta_load_font(36, 'bold'), fill=placeholder_text)
+
+    if rubric:
+        rf = _insta_load_font(34, 'bold')
+        rb = draw.textbbox((0, 0), rubric, font=rf)
+        rw, rh = rb[2] - rb[0], rb[3] - rb[1]
+        x1, y1 = _fc_RUBRIC_LEFT, _fc_RUBRIC_TOP
+        x2 = x1 + rw + _fc_RUBRIC_PADDING_X * 2
+        y2 = y1 + rh + _fc_RUBRIC_PADDING_Y * 2
+        draw.rectangle([x1, y1, x2, y2], fill='#6C3CE1')
+        draw.text((x1 + (x2 - x1 - rw) // 2, y1 + (y2 - y1 - rh) // 2 - 4),
+                  rubric, font=rf, fill='white')
+
+    title_y = _fc_TITLE_TOP
+    max_title_height = 380
+    title_font_size = 56
+    title_lines = []
+
+    for size in range(72, 32, -2):
+        tf = _insta_load_font(size, 'bold')
+        words = title.upper().split()
+        lines, cur = [], []
+        for word in words:
+            test = ' '.join(cur + [word])
+            bb = draw.textbbox((0, 0), test, font=tf)
+            if bb[2] - bb[0] <= _fc_TITLE_MAX_WIDTH:
+                cur.append(word)
+            else:
+                if cur:
+                    lines.append(' '.join(cur))
+                cur = [word]
+        if cur:
+            lines.append(' '.join(cur))
+        if lines:
+            lb = draw.textbbox((0, 0), "A", font=tf)
+            lh = lb[3] - lb[1]
+            th = len(lines) * lh + (len(lines) - 1) * _fc_TITLE_LINE_SPACING
+            if th <= max_title_height and len(lines) <= 4:
+                title_font_size = size
+                title_lines = lines
+                break
+    else:
+        tf = _insta_load_font(32, 'bold')
+        words = title.upper().split()
+        lines, cur = [], []
+        for word in words:
+            test = ' '.join(cur + [word])
+            bb = draw.textbbox((0, 0), test, font=tf)
+            if bb[2] - bb[0] <= _fc_TITLE_MAX_WIDTH:
+                cur.append(word)
+            else:
+                if cur:
+                    lines.append(' '.join(cur))
+                cur = [word]
+        if cur:
+            lines.append(' '.join(cur))
+        title_lines = lines
+        title_font_size = 32
+
+    title_font = _insta_load_font(title_font_size, 'bold')
+    purple_font = _insta_load_font(title_font_size, 'bold')
+    lb = draw.textbbox((0, 0), "A", font=title_font)
+    lh = lb[3] - lb[1]
+
+    current_y = title_y
+    for line in title_lines:
+        cx = 50
+        for word in line.split():
+            is_hl = word in [w.upper() for w in highlight_words]
+            font = purple_font if is_hl else title_font
+            color = '#6C3CE1' if is_hl else text_color
+            draw.text((cx, current_y), word, font=font, fill=color)
+            wb = draw.textbbox((0, 0), word, font=font)
+            cx += (wb[2] - wb[0]) + 10
+        current_y += lh + _fc_TITLE_LINE_SPACING
+    title_end_y = current_y - _fc_TITLE_LINE_SPACING
+
+    LINE_TOP = title_end_y + _fc_LINE_TOP_OFFSET
+    draw.rectangle([50, LINE_TOP, _fc_W - 50, LINE_TOP + _fc_LINE_HEIGHT], fill='#6C3CE1')
+
+    text_y = LINE_TOP + _fc_LINE_HEIGHT + _fc_TEXT_TOP_OFFSET
+    available_text_height = _fc_H - text_y - (50 if reserve_link else 12)
+    if content and content != "Текст отсутствует":
+        paragraphs = [p.strip() for p in content.split('\n\n') if p.strip()]
+    else:
+        paragraphs = ["Текст отсутствует"]
+
+    text_font_size = 34
+    wrapped_paragraphs = []
+    # Основной текст классик-шаблона всегда меньше заголовка (минимум на 2pt)
+    classic_text_max = max(20, title_font_size - 2)
+    classic_text_start = min(42, classic_text_max)
+    for size in range(classic_text_start, 19, -2):
+        tf = _insta_load_font(size, 'regular')
+        sb = draw.textbbox((0, 0), "A", font=tf)
+        sh = sb[3] - sb[1]
+        total_h = 0
+        tmp = []
+        for para in paragraphs:
+            cpl = int((_fc_W - 100) / (size * 0.6))
+            w = textwrap.wrap(para, width=cpl) or [para]
+            tmp.append(w)
+            total_h += len(w) * (sh + 8) + 18
+        if total_h <= available_text_height:
+            text_font_size = size
+            wrapped_paragraphs = tmp
+            break
+    else:
+        tf = _insta_load_font(20, 'regular')
+        sb = draw.textbbox((0, 0), "A", font=tf)
+        sh = sb[3] - sb[1]
+        for para in paragraphs:
+            cpl = int((_fc_W - 100) / (20 * 0.6))
+            wrapped_paragraphs.append(textwrap.wrap(para, width=cpl) or [para])
+        text_font_size = 20
+
+    text_font = _insta_load_font(text_font_size, 'regular')
+    sb = draw.textbbox((0, 0), "A", font=text_font)
+    sh = sb[3] - sb[1]
+    pos_y = text_y
+    for para_lines in wrapped_paragraphs:
+        for line in para_lines:
+            draw.text((50, pos_y), line, font=text_font, fill=text_color)
+            pos_y += sh + 8
+        pos_y += 18
+
+    return canvas
+
+def make_card_fdr_classic(photo_bytes,title,body):
+    with Image.open(BytesIO(photo_bytes)) as im:
+        canvas=_fider_classic_canvas(strip_html_tags(title or ''),strip_html_tags(body or ''),'НОВОСТИ',[], 'light',photo_path=im,reserve_link=False)
+    out=BytesIO(); canvas.resize((720,1280),Image.Resampling.LANCZOS).save(out,'JPEG',quality=94); out.seek(0); return out
+
 def _all_story(raw, title, body, white):
     with tempfile.TemporaryDirectory(prefix="insta_story_") as d:
         path=os.path.join(d,"photo.jpg")
@@ -8950,10 +9130,10 @@ def _all_worker(token,job,keys):
                     for n,(kind,value) in enumerate(media,1):
                         if isinstance(value,dict): value=value['file_id']
                         wm={'МН':'mn','ЧП':'chp'}.get(job['wm'])
-                        if kind=='video' and k in ('MN','CHP','AM','FDR_STORY'):
+                        if kind=='video' and k in ('MN','CHP','AM','FDR_STORY','FDR_CLASSIC'):
                             data=render_template_video(dict(template=k,title=job['title'],body_raw=job['body'],video_file_id=value,text_position='top' if k=='AM' else job['position'],am_lines=3),watermark=wm)
                             data=_all_video_finish(data,job)
-                            w,h=(STORY_W,STORY_H) if k=='FDR_STORY' else (TARGET_W,TARGET_H)
+                            w,h=(STORY_W,STORY_H) if k in ('FDR_STORY','FDR_CLASSIC') else (TARGET_W,TARGET_H)
                             sent=send_video_with_retry(chat,data,caption=label,width=w,height=h); ext='mp4'
                         else:
                             raw=_all_frame(value) if kind=='video' else (tg_file_bytes(value) if isinstance(value,str) else value)
