@@ -3672,6 +3672,7 @@ def on_watermark_type(c):
             send_message_with_retry(c.message.chat.id, "Выбери действие 👇", reply_markup=main_menu_kb())
             return
         user_state[uid] = st
+        send_message_with_retry(c.message.chat.id, '⏳ Начинаю нанесение водяного знака - ожидайте')
         video_template_preview(uid, c.message.chat.id, wm_type)
         return
 
@@ -3698,6 +3699,7 @@ def on_watermark_type(c):
             return
     
     safe_answer_callback_query(c.id, f"✅ Наношу водяной знак {wm_type.upper()}...")
+    send_message_with_retry(c.message.chat.id, '⏳ Начинаю нанесение водяного знака - ожидайте')
     
     try:
         if wm_type == "mn":
@@ -5049,7 +5051,7 @@ def on_crop_watermark(c):
         return
     job_state = dict(st)
     clear_state(uid)
-    send_message_with_retry(c.message.chat.id, "⏳ Обрабатываю фото и видео…")
+    send_message_with_retry(c.message.chat.id, "⏳ Обрабатываю фото и видео…" if choice == "none" else '⏳ Начинаю нанесение водяного знака - ожидайте')
     threading.Thread(target=_run_crop, args=(uid,c.message.chat.id,job_state["crop_format"],None if choice == "none" else choice,job_state),daemon=True).start()
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("shortnews:"))
@@ -5066,7 +5068,7 @@ def on_short_news_shorten(c):
     action = parts[2]
     if action not in ("shorten", "rewrite", "mn", "chp", "logo_mn", "none"):
         return
-    processing = send_message_with_retry(chat_id, "⏳ Обрабатываю новость…")
+    processing = send_message_with_retry(chat_id, '⏳ Начинаю нанесение водяного знака - ожидайте' if action in ("mn", "chp", "logo_mn") else "⏳ Обрабатываю новость…")
     try:
         if action == "shorten":
             current = html.unescape(re.sub(r"</?b>", "", result))
@@ -7109,6 +7111,7 @@ def on_direct_video_callback(c):
 # =========================
 def _send_plain_video_watermark(chat_id, file_id, kind, uid):
     try:
+        send_message_with_retry(chat_id, '⏳ Начинаю нанесение водяного знака - ожидайте')
         data = tg_file_bytes(file_id)
         if len(data) > MAX_FILE_SIZE:
             raise ValueError("Видео больше 50 МБ")
@@ -7125,6 +7128,8 @@ def _send_plain_video_watermark(chat_id, file_id, kind, uid):
 def handle_converter(message):
     _converter_offer(message)
 
+# Documents use the same explicit allowlist as the main bot.
+os.environ["DOCS_ADMIN_IDS"] = ",".join(str(uid) for uid in sorted(_ALLOWED_IDS))
 from documents import install as install_documents
 install_documents(bot, main_menu_kb, clear_state)
 
@@ -7868,7 +7873,7 @@ def on_photo_or_document(message):
             if not check_file_size(photo_bytes):
                 bot.reply_to(message, "❌ Файл слишком большой. Максимум 20MB.")
                 return
-            processing_msg = bot.reply_to(message, "⏳ Наношу водяной знак...")
+            processing_msg = bot.reply_to(message, '⏳ Начинаю нанесение водяного знака - ожидайте')
             wm_type = st.get("watermark_type", "mn")
             if wm_type == "mn":
                 result = apply_watermark_mn(photo_bytes)
@@ -8249,7 +8254,7 @@ def _outro_group_wrapper(*args, **kwargs):
             _outro_offer(msg, getattr(item, 'media', None))
     return messages
 
-def _outro_render(src, dst, folder):
+def _outro_render(src, dst, folder, watermark=None):
     info = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',src], timeout=30))
     v = next(x for x in info['streams'] if x['codec_type']=='video')
     w,h = int(v['width']),int(v['height'])
@@ -8276,6 +8281,16 @@ def _outro_render(src, dst, folder):
     gaps=[int(size*.42),int(size*.22)]
     total=sum(b[3]-b[1] for b in boxes)+sum(gaps)
     y=(h-total)/2
+    if watermark in ('mn', 'chp'):
+        mark_text, mark_path = ('MINSK NEWS', FONT_MONTSERRAT_BLACK) if watermark == 'mn' else ('ЧП Минск', FONT_CHP)
+        mark_size = max(1, int(min(w,h)*.045))
+        mark_font = load_font(mark_path, mark_size)
+        mark_box = draw.textbbox((0,0), mark_text, font=mark_font)
+        mark_h = mark_box[3]-mark_box[1]
+        mark_gap = max(1, int(size*.65))
+        y = (h-total-mark_h-mark_gap)/2
+        draw.text(((w-(mark_box[2]-mark_box[0]))/2-mark_box[0], y-mark_box[1]), mark_text, font=mark_font, fill=(180,180,180))
+        y += mark_h + mark_gap
     for i,(line,b,f) in enumerate(zip(lines,boxes,fonts)):
         draw.text(((w-(b[2]-b[0]))/2-b[0],y-b[1]),line,font=f,fill='white')
         y+=b[3]-b[1]+(gaps[i] if i<2 else 0)
@@ -8327,18 +8342,44 @@ def _start_manual_outro(uid, chat, file_id, caption='', size=None):
     if size and size > 20_000_000:
         send_message_with_retry(chat, 'Видео больше 20 МБ. Сначала сожми его в конвертере до 15 МБ.')
         return
+    import uuid
+    token = uuid.uuid4().hex[:12]
+    user_state[uid] = {'step': 'waiting_outro_brand', 'outro_token': token, 'outro_file': file_id, 'outro_caption': caption, 'outro_size': size}
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(InlineKeyboardButton('МН', callback_data='outrobrand:'+token+':mn'), InlineKeyboardButton('ЧП', callback_data='outrobrand:'+token+':chp'))
+    kb.add(InlineKeyboardButton('Отмена', callback_data='outrobrand:'+token+':cancel'))
+    send_message_with_retry(chat, 'Выбери водяной знак для концовки:', reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith('outrobrand:'))
+def on_outro_brand(c):
+    uid, chat = c.from_user.id, c.message.chat.id
+    _, token, brand = c.data.split(':', 2)
+    st = user_state.get(uid) or {}
+    if uid not in _ALLOWED_IDS or uid != chat or st.get('step') != 'waiting_outro_brand' or st.get('outro_token') != token or brand not in ('mn','chp','cancel'):
+        safe_answer_callback_query(c.id, 'Выбор устарел'); return
+    safe_answer_callback_query(c.id)
+    if brand == 'cancel':
+        clear_state(uid)
+        send_message_with_retry(chat, 'Отменено', reply_markup=main_menu_kb()); return
+    _run_manual_outro(uid, chat, st['outro_file'], st.get('outro_caption',''), st.get('outro_size'), brand)
+
+def _run_manual_outro(uid, chat, file_id, caption='', size=None, watermark=None):
+    if uid not in _ALLOWED_IDS or uid != chat: return
+    if size and size > 20_000_000:
+        send_message_with_retry(chat, 'Видео больше 20 МБ. Сначала сожми его в конвертере до 15 МБ.')
+        return
     if not _outro_slot.acquire(blocking=False):
         send_message_with_retry(chat, 'Концовка уже обрабатывается. Попробуй чуть позже.')
         return
     clear_state(uid)
     def worker():
         try:
-            send_message_with_retry(chat, '⏳ Добавляю концовку…')
+            send_message_with_retry(chat, '⏳ Начинаю нанесение водяного знака - ожидайте' if watermark else '⏳ Добавляю концовку…')
             with tempfile.TemporaryDirectory(prefix='manual_outro_') as folder:
                 src = os.path.join(folder, 'source.mp4')
                 dst = os.path.join(folder, 'final.mp4')
                 with open(src, 'wb') as f: f.write(tg_file_bytes(file_id))
-                w, h = _outro_render(src, dst, folder)
+                w, h = _outro_render(src, dst, folder, watermark=watermark)
                 with open(dst, 'rb') as f:
                     _outro_send(chat, f, caption=caption[:1024] or '✅ Концовка добавлена', width=w, height=h, supports_streaming=True, timeout=180)
         except Exception:
