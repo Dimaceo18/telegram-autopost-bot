@@ -8264,46 +8264,43 @@ def _outro_render(src, dst, folder, watermark=None):
     duration = float(info['format']['duration'])
     fps = v.get('avg_frame_rate','25/1')
     if fps in ('0/0','0/1'): fps='25/1'
-    image = Image.new('RGB',(w,h),'black'); draw=ImageDraw.Draw(image)
-    lines=['Подпишись,','чтобы быть в курсе','всех новостей!']
-    def outro_font(size, weight):
-        for path in ('Montserrat-SemiBold.ttf' if weight==600 else 'Montserrat-Medium.ttf', 'Montserrat-Variable.ttf'):
-            try:
-                f=ImageFont.truetype(path,size)
-                if path.endswith('Variable.ttf'): f.set_variation_by_axes([weight])
-                return f
-            except Exception: pass
-        return load_font('Inter-Regular.ttf',size)
-    for size in range(max(1,int(min(w,h)*.085)),0,-1):
-        fonts=[outro_font(size,600),outro_font(max(1,int(size*.66)),500),outro_font(max(1,int(size*.66)),500)]
-        boxes=[draw.textbbox((0,0),line,font=f) for line,f in zip(lines,fonts)]
-        if max(b[2]-b[0] for b in boxes)<=w*.76: break
-    gaps=[int(size*.42),int(size*.22)]
-    total=sum(b[3]-b[1] for b in boxes)+sum(gaps)
-    y=(h-total)/2
-    if watermark in ('mn', 'chp'):
-        mark_text, mark_path = ('MINSK NEWS', FONT_MONTSERRAT_BLACK) if watermark == 'mn' else ('ЧП Минск', FONT_CHP)
-        mark_size = max(1, int(min(w,h)*.045))
-        mark_font = load_font(mark_path, mark_size)
-        mark_box = draw.textbbox((0,0), mark_text, font=mark_font)
-        mark_h = mark_box[3]-mark_box[1]
-        mark_gap = max(1, int(size*.65))
-        y = (h-total-mark_h-mark_gap)/2
-        draw.text(((w-(mark_box[2]-mark_box[0]))/2-mark_box[0], y-mark_box[1]), mark_text, font=mark_font, fill=(180,180,180))
-        y += mark_h + mark_gap
-    for i,(line,b,f) in enumerate(zip(lines,boxes,fonts)):
-        draw.text(((w-(b[2]-b[0]))/2-b[0],y-b[1]),line,font=f,fill='white')
-        y+=b[3]-b[1]+(gaps[i] if i<2 else 0)
-    png=os.path.join(folder,'outro.png'); image.save(png)
+    import math
+    unit=min(w/320,h/400)
+    def u(n): return max(1,round(n*unit))
+    cx=w/2; cy=h/2
+    def font(n): return load_font(FONT_CHP,u(n))
+    def centered(draw, text, f, x, y, fill):
+        box=draw.textbbox((0,0),text,font=f)
+        draw.text((x-(box[0]+box[2])/2,y-(box[1]+box[3])/2),text,font=f,fill=fill)
+    for frame in range(50):
+        t=frame/25
+        image=Image.new('RGB',(w,h),'black'); draw=ImageDraw.Draw(image)
+        reveal=min(1,t/.32); reveal=1-(1-reveal)**3
+        if watermark in ('mn','chp'):
+            centered(draw,'MINSK NEWS' if watermark=='mn' else 'ЧП Минск',font(18),cx,cy-u(103), (153,153,153))
+        half=u(135)*reveal
+        if half>=1:
+            draw.rounded_rectangle((cx-half,cy-u(67),cx+half,cy-u(12)),radius=min(u(6),int(half)),fill='white')
+        if t>=.28:
+            centered(draw,'Подпишись,',font(34),cx,cy-u(39),'black')
+        alpha=round(255*min(1,max(0,(t-.25)/.28)))
+        centered(draw,'чтобы быть в курсе',font(24),cx,cy+u(16),(alpha,)*3)
+        centered(draw,'всех новостей!',font(24),cx,cy+u(48),(alpha,)*3)
+        shift=u(4)*math.sin(t*2*math.pi/0.85)
+        for dy in (0,u(14)):
+            yy=cy+u(86)+dy+shift
+            draw.line([(cx-u(14),yy),(cx,yy+u(14)),(cx+u(14),yy)],fill=(alpha,)*3,width=u(2.5),joint='curve')
+        image.save(os.path.join(folder,f'outro_{frame:03d}.png'))
+    png=os.path.join(folder,'outro_%03d.png')
     audio=any(x['codec_type']=='audio' for x in info['streams'])
-    vf=f"[0:v]fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];[1:v]fps={fps},setsar=1,format=yuv420p,zoompan=z='min(1.025,1+on*0.002)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},fade=t=in:st=0:d=0.4,trim=duration=2,setpts=PTS-STARTPTS[v1]"
+    vf=f"[0:v]fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];[1:v]fps={fps},setsar=1,format=yuv420p,trim=duration=2,setpts=PTS-STARTPTS[v1]"
     if audio:
         vf+=f';[0:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration},asetpts=PTS-STARTPTS[a0];anullsrc=r=48000:cl=stereo,atrim=duration=2[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]'
     else: vf+=';[v0][v1]concat=n=2:v=1:a=0[v]'
     for attempt in range(3):
         bitrate=int(45_000_000*8*.92/(duration+2)*(.72**attempt))-128000
         if bitrate<20000: raise ValueError('Видео слишком длинное для лимита Telegram')
-        cmd=['ffmpeg','-nostdin','-v','error','-y','-i',src,'-loop','1','-framerate',fps,'-t','2','-i',png,'-filter_complex_threads','1','-filter_complex',vf,'-map','[v]']
+        cmd=['ffmpeg','-nostdin','-v','error','-y','-i',src,'-framerate','25','-i',png,'-filter_complex_threads','1','-filter_complex',vf,'-map','[v]']
         if audio: cmd+=['-map','[a]','-c:a','aac','-b:a','128k']
         cmd+=['-c:v','libx264','-threads','2','-preset','veryfast','-crf',str(20+attempt*4),'-maxrate',str(bitrate),'-bufsize',str(bitrate*2),'-pix_fmt','yuv420p','-movflags','+faststart',dst]
         subprocess.run(cmd,check=True,timeout=3600,capture_output=True)
