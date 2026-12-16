@@ -7,7 +7,11 @@ BTN='📑 Документы'
 PUBLIC='Для пабликов'
 BLOG='Для блогеров'
 BLOGGERS={'Чтопочем':['https://www.instagram.com/chtopochem_minsk/'],'Куда Минск':['https://www.instagram.com/kudaminsk/'],'Затестил':['https://www.instagram.com/zatestil/']}
+SINGLE_BLOGGERS=tuple(BLOGGERS)
 BLOGGERS['Все сразу']=[url for urls in BLOGGERS.values() for url in urls]
+def blogger_urls(o):
+ names=o.get('blogger_names') or [o['blogger']]
+ return [url for name in names for url in BLOGGERS[name]]
 def blogger_template(kind):
  ext='docx' if kind=='dogovor' else 'xlsx'
  for stem in (kind.capitalize()+'-blogger',kind.capitalize()+' - blogger',kind+' - blogger',kind+'-blogger',kind+'_blogger'):
@@ -18,7 +22,7 @@ def pricing(o):
  if o.get('section')==BLOG:
   from decimal import Decimal
   price=Decimal(o['price']); a=(price/2).quantize(Decimal('0.01')); b=price-a
-  return {'название':o['blogger'],'площадки':[{'url':u} for u in BLOGGERS[o['blogger']]]},price,a,b
+  return {'название':o['blogger'],'площадки':[{'url':u} for u in blogger_urls(o)]},price,a,b
  t=tariffs(); tariff=t[o['tariff']]; price=tariff[o['mode']]; split=t['разбивка_сумм'][str(price)]; return tariff,price,split['разработка'],split['размещение']
 def money_words(price):
  from num2words import num2words
@@ -92,7 +96,7 @@ def generate_blogger(c,o):
  tariff,price,a,b=pricing(o)
  d=datetime.strptime(o['date'],'%d.%m.%Y'); act=datetime.strptime(o['act'],'%d.%m.%Y')
  n=o['number']; sn=o['invoice']; an=o['actnum']; words=money_words(price)
- urls='\n'.join(BLOGGERS[o['blogger']]); placement='Размещение контента в Instagram:\n'+urls
+ urls='\n'.join(blogger_urls(o)); placement='Размещение контента в Instagram:\n'+urls
  tax='УНП '+c['unp']+(' ОКПО '+c['okpo'] if c.get('okpo') else '')
  bank='Банк: р/с '+c['iban']+' в '+c['bank']+', БИК: '+c['bic']+('\n'+c['bank_address'] if c.get('bank_address') else '')
  files=[]
@@ -231,7 +235,7 @@ def install(bot, main_menu, clear_state):
   s['step']='client'; say(m,'Выберите контрагента:',[NEW]+([UPDATE] if s.get('section')!=BLOG else [])+([DELETE] if names else [])+names)
  def pick_tariff(m,s):
   if s.get('section')==BLOG:
-   s['step']='blogger';say(m,'Выберите блогера:',list(BLOGGERS));return
+   s['step']='blogger';say(m,'Выберите блогера или количество:',list(SINGLE_BLOGGERS)+['Два блогера','Все сразу']);return
   s['step']='tariff'; say(m,'Выберите тариф:',[v['название'] for k,v in tariffs().items() if k!='разбивка_сумм'])
  def next_field(m,s):
   c=s['client']
@@ -270,8 +274,17 @@ def install(bot, main_menu, clear_state):
     if text not in (PUBLIC,BLOG):raise ValueError('Выберите направление.')
     s['section']=text;choose(m,s)
    elif step=='blogger':
+    if text=='Два блогера':
+     s['step']='blogger_first';say(m,'Выберите первого блогера:',SINGLE_BLOGGERS);return
     if text not in BLOGGERS:raise ValueError('Выберите блогера из списка.')
+    s.pop('blogger_names',None)
     s['blogger']=text;s['step']='blog_price';say(m,'Введите общую стоимость услуг в BYN, например 850 или 850,50.')
+   elif step=='blogger_first':
+    if text not in SINGLE_BLOGGERS:raise ValueError('Выберите первого блогера из списка.')
+    s['blogger_names']=[text];s['step']='blogger_second';say(m,'Выберите второго блогера:',[x for x in SINGLE_BLOGGERS if x!=text])
+   elif step=='blogger_second':
+    if text not in SINGLE_BLOGGERS or text in s['blogger_names']:raise ValueError('Выберите другого блогера из списка.')
+    s['blogger_names'].append(text);s['blogger']=' + '.join(s['blogger_names']);s['step']='blog_price';say(m,'Введите общую стоимость услуг в BYN, например 850 или 850,50.')
    elif step=='blog_price':
     from decimal import Decimal
     if not re.fullmatch(r'\d{1,8}(?:[.,]\d{1,2})?',text) or Decimal(text.replace(',','.'))<=0:raise ValueError('Введите положительную сумму в BYN, до двух знаков после запятой.')
