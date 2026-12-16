@@ -1300,7 +1300,7 @@ def apply_test_watermark_if_needed(photo_bytes: bytes, channel_type: str = None,
 # CARD MAKING FUNCTIONS
 # =========================
 
-def make_card_mn(photo_bytes: bytes, title_text: str, text_position: str = TEXT_POSITION_TOP) -> BytesIO:
+def make_card_mn(photo_bytes: bytes, title_text: str, text_position: str = TEXT_POSITION_TOP, _return_image=False) -> BytesIO:
     ensure_fonts()
     clean_title = strip_html_tags(title_text)
     clean_title = clean_title_for_card(clean_title)
@@ -1356,6 +1356,8 @@ def make_card_mn(photo_bytes: bytes, title_text: str, text_position: str = TEXT_
     
     footer_x = (img.width - footer_w) // 2
     draw.text((footer_x, footer_y), FOOTER_TEXT, font=footer_font, fill="white")
+    if _return_image:
+        return img
     out = BytesIO()
     img.save(out, format="JPEG", quality=95, subsampling=0, optimize=True)
     out.seek(0)
@@ -1467,7 +1469,7 @@ def make_card_mn_tg(photo_bytes: bytes, title_text: str, text_position: str = TE
     out.seek(0)
     return out
 
-def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT_POSITION_TOP) -> BytesIO:
+def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT_POSITION_TOP, _return_image=False) -> BytesIO:
     ensure_fonts()
     clean_title = strip_html_tags(title_text)
     clean_title = clean_title_for_card(clean_title)
@@ -1507,6 +1509,8 @@ def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT
         draw.text((margin_x, y), ln, font=font, fill="white")
         y += line_height + 2
     
+    if _return_image:
+        return img
     out = BytesIO()
     img.save(out, format="JPEG", quality=95, subsampling=0, optimize=True)
     out.seek(0)
@@ -6338,7 +6342,42 @@ def on_publish_to_channel(c):
 def has_design_video(st):
     return bool(st.get("video_file_id") or (st.get("video_info") or {}).get("file_id")) and not st.get("photo_bytes")
 
+def _fast_news_video(st):
+    from PIL import ImageChops
+    tpl = st.get("template", "MN")
+    w, h = TARGET_W, TARGET_H
+    pos = st.get("text_position", "top")
+    blank = BytesIO()
+    Image.new("RGB", (w,h), "black").save(blank, "PNG")
+    renderer = make_card_chp if tpl == "CHP" else make_card_mn
+    text_mask = renderer(blank.getvalue(), st.get("title", ""), pos, _return_image=True).convert("L")
+    factor, pct, maximum = (0.85, CHP_GRADIENT_PCT, 220) if tpl == "CHP" else (0.55, CHP_GRADIENT_PCT*0.75, 165)
+    gh = int(h*pct)
+    values = []
+    for y in range(h):
+        d = y if pos == TEXT_POSITION_TOP else h-1-y
+        grad = int(maximum*(1-d/max(1,gh-1))) if d < gh else 0
+        values.append(round(255-(255-grad)*factor))
+    alpha = Image.new("L", (1,h)); alpha.putdata(values)
+    alpha = alpha.resize((w,h))
+    layer = Image.new("RGBA", (w,h), (0,0,0,0)); layer.putalpha(alpha)
+    white = Image.new("RGBA", (w,h), "white"); white.putalpha(text_mask)
+    layer = Image.alpha_composite(layer, white)
+    with tempfile.TemporaryDirectory(prefix="fast_news_") as tmp:
+        src, png, dst = [os.path.join(tmp,n) for n in ("source.mp4","overlay.png","result.mp4")]
+        logger.info("FAST VIDEO: downloading %s", tpl)
+        with open(src,"wb") as f: f.write(tg_file_bytes(st.get("video_file_id") or st["video_info"]["file_id"]))
+        layer.save(png)
+        logger.info("FAST VIDEO: encoding %s", tpl)
+        subprocess.run(["ffmpeg","-y","-nostdin","-loglevel","error","-filter_complex_threads","1","-i",src,"-i",png,
+            "-filter_complex",f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps=25[v];[v][1:v]overlay=0:0:format=auto,format=yuv420p[out]",
+            "-map","[out]","-map","0:a?","-t","60","-c:v","libx264","-preset","ultrafast","-crf","23","-maxrate","4M","-bufsize","8M","-threads","2","-c:a","aac","-b:a","128k","-movflags","+faststart",dst],check=True,timeout=180,capture_output=True)
+        logger.info("FAST VIDEO: finished %s", tpl)
+        with open(dst,"rb") as f: return f.read()
+
 def render_template_video(st, watermark=None):
+    if st.get("template", "MN") in ("MN", "CHP") and not watermark:
+        return _fast_news_video(st)
     # Use the actual photo renderer for every video frame, not an inferred overlay.
     tpl = st.get("template", "MN")
     w, h = (STORY_W, STORY_H) if tpl in ("FDR_STORY", "FDR_CLASSIC") else (TARGET_W, TARGET_H)
