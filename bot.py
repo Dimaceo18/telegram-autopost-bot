@@ -6578,10 +6578,27 @@ def on_tpl(c):
             send_message_with_retry(c.message.chat.id, f"💜 Выбран шаблон <b>Пост ФДР</b>\n\n📸 Пришли фото:", parse_mode="HTML")
     
     elif tpl == "FDR_STORY":
-        if has_design_video(st) and st.get("title") and st.get("body_raw"):
+        original = st.get("original_text") or st.get("original_text_for_ai") or ""
+        if original:
+            original_title, original_body = split_title_and_body(original)
+            if original_body:
+                st["title"] = clean_title_for_card(original_title)
+                st["body_raw"] = original_body
+        if has_photo and st.get("title") and st.get("body_raw"):
             user_state[uid] = st
             safe_answer_callback_query(c.id, "Оформляю сторис")
-            video_template_preview(uid, c.message.chat.id)
+            if has_design_video(st):
+                video_template_preview(uid, c.message.chat.id)
+            else:
+                try:
+                    card = make_card_fdr_story(st["photo_bytes"], st["title"], st["body_raw"])
+                    st["card_bytes"] = card.getvalue()
+                    st["step"] = "waiting_action"
+                    send_photo_with_retry(c.message.chat.id, BytesIO(st["card_bytes"]), caption=build_caption_html(st["title"], st["body_raw"]), parse_mode="HTML", reply_markup=preview_kb(st))
+                except Exception:
+                    logger.exception("FDR story failed")
+                    send_message_with_retry(c.message.chat.id, "Не удалось оформить сторис.", reply_markup=template_kb())
+            safe_delete_message(c.message.chat.id, c.message.message_id)
             return
         if has_photo:
             if st.get("title"):
@@ -8263,7 +8280,7 @@ def _outro_offer(msg, source):
             _outro_jobs[token] = (folder, msg.chat.id, msg.caption, getattr(msg, 'caption_entities', None), size)
         timer = threading.Timer(900, _outro_drop, args=(token,)); timer.daemon = True; timer.start()
         kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton('🎬 Добавить концовку · 2 сек.', callback_data='outro:'+token))
+        kb.add(InlineKeyboardButton('🎬 Добавить концовку · 5 сек.', callback_data='outro:'+token))
         bot.send_message(msg.chat.id, 'Добавить заставку в конец этого видео?', reply_markup=kb, reply_to_message_id=msg.message_id)
     except Exception:
         logger.exception('Outro offer failed')
@@ -8302,7 +8319,7 @@ def _outro_render(src, dst, folder, watermark=None):
     def centered(draw, text, f, x, y, fill):
         box=draw.textbbox((0,0),text,font=f)
         draw.text((x-(box[0]+box[2])/2,y-(box[1]+box[3])/2),text,font=f,fill=fill)
-    for frame in range(50):
+    for frame in range(125):
         t=frame/25
         image=Image.new('RGB',(w,h),'black'); draw=ImageDraw.Draw(image)
         reveal=min(1,t/.32); reveal=1-(1-reveal)**3
@@ -8314,8 +8331,8 @@ def _outro_render(src, dst, folder, watermark=None):
         if t>=.28:
             centered(draw,'Подпишись,',font(34),cx,cy-u(39),'black')
         alpha=round(255*min(1,max(0,(t-.25)/.28)))
-        centered(draw,'чтобы быть в курсе',font(24),cx,cy+u(16),(alpha,)*3)
-        centered(draw,'всех новостей!',font(24),cx,cy+u(48),(alpha,)*3)
+        centered(draw,'чтобы не пропустить',font(24),cx,cy+u(16),(alpha,)*3)
+        centered(draw,'важное!',font(24),cx,cy+u(48),(alpha,)*3)
         shift=u(4)*math.sin(t*2*math.pi/0.85)
         for dy in (0,u(14)):
             yy=cy+u(86)+dy+shift
@@ -8323,12 +8340,12 @@ def _outro_render(src, dst, folder, watermark=None):
         image.save(os.path.join(folder,f'outro_{frame:03d}.png'))
     png=os.path.join(folder,'outro_%03d.png')
     audio=any(x['codec_type']=='audio' for x in info['streams'])
-    vf=f"[0:v]fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];[1:v]fps={fps},setsar=1,format=yuv420p,trim=duration=2,setpts=PTS-STARTPTS[v1]"
+    vf=f"[0:v]fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];[1:v]fps={fps},setsar=1,format=yuv420p,trim=duration=5,setpts=PTS-STARTPTS[v1]"
     if audio:
-        vf+=f';[0:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration},asetpts=PTS-STARTPTS[a0];anullsrc=r=48000:cl=stereo,atrim=duration=2[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]'
+        vf+=f';[0:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration},asetpts=PTS-STARTPTS[a0];anullsrc=r=48000:cl=stereo,atrim=duration=5[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]'
     else: vf+=';[v0][v1]concat=n=2:v=1:a=0[v]'
     for attempt in range(3):
-        bitrate=int(45_000_000*8*.92/(duration+2)*(.72**attempt))-128000
+        bitrate=int(45_000_000*8*.92/(duration+5)*(.72**attempt))-128000
         if bitrate<20000: raise ValueError('Видео слишком длинное для лимита Telegram')
         cmd=['ffmpeg','-nostdin','-v','error','-y','-i',src,'-framerate','25','-i',png,'-filter_complex_threads','1','-filter_complex',vf,'-map','[v]']
         if audio: cmd+=['-map','[a]','-c:a','aac','-b:a','128k']
