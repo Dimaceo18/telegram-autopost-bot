@@ -394,6 +394,7 @@ def watermark_type_kb():
         InlineKeyboardButton("📰 МН (MINSK NEWS)", callback_data="watermark:mn"),
         InlineKeyboardButton("🚨 ЧП (Минск ЧП)", callback_data="watermark:chp"),
         InlineKeyboardButton("🖼️ ЛОГО MN", callback_data="watermark:logo_mn"),
+        InlineKeyboardButton("Вести Минска", callback_data="watermark:vesti"),
         InlineKeyboardButton("◀️ Назад", callback_data="watermark:back")
     )
     kb.add(InlineKeyboardButton("🎬 Добавить концовку", callback_data="watermark:outro"))
@@ -1774,6 +1775,16 @@ def apply_watermark_mn(photo_bytes: bytes) -> BytesIO:
     return output
 
 
+def apply_watermark_vesti(photo_bytes: bytes) -> BytesIO:
+    with Image.open(BytesIO(photo_bytes)) as source:
+        img = source.convert("RGBA")
+    result = Image.alpha_composite(img, _media_watermark_layer(*img.size, "vesti")).convert("RGB")
+    output = BytesIO()
+    result.save(output, format="JPEG", quality=95, optimize=True)
+    output.seek(0)
+    return output
+
+
 def apply_watermark_chp(photo_bytes: bytes) -> BytesIO:
     try:
         img = Image.open(BytesIO(photo_bytes)).convert("RGBA")
@@ -2040,7 +2051,7 @@ _short_news_lock = threading.Lock()
 def short_news_kb(token):
     kb = InlineKeyboardMarkup(row_width=1)
     for label, action in (("✂️ Сделать короче", "shorten"), ("🔄 Переделать текст", "rewrite"), ("📰 Водяной знак MINSK NEWS", "mn"),
-                          ("🚨 Водяной знак ЧП Минск", "chp"), ("🖼️ ЛОГО MN", "logo_mn"),
+                          ("🚨 Водяной знак ЧП Минск", "chp"), ("🖼️ ЛОГО MN", "logo_mn"), ("Вести Минска", "vesti"),
                           ("➖ Без водяного знака", "none")):
         kb.add(InlineKeyboardButton(label, callback_data=f"shortnews:{token}:{action}"))
     return kb
@@ -2063,7 +2074,7 @@ def _short_news_send(chat_id, uid, result, originals, watermark=None, prepared=N
                 prepared.append((kind, value))
             elif kind == "photo":
                 raw = tg_file_bytes(value) if isinstance(value, str) else value
-                fn = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark]
+                fn = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn, "vesti": apply_watermark_vesti}[watermark]
                 prepared.append((kind, fn(raw).getvalue()))
             else:
                 raw = tg_file_bytes(value)
@@ -3734,6 +3745,9 @@ def on_watermark_type(c):
         elif wm_type == "chp":
             result = apply_watermark_chp(st["photo_bytes"])
             watermark_name = "ЧП Минск"
+        elif wm_type == "vesti":
+            result = apply_watermark_vesti(st["photo_bytes"])
+            watermark_name = "Вести Минска"
         elif wm_type == "logo_mn":
             result = apply_watermark_logo_mn(st["photo_bytes"])
             watermark_name = "ЛОГО MN"
@@ -4805,7 +4819,7 @@ def _start_crop(chat_id, uid):
 def crop_watermark_kb():
     kb = InlineKeyboardMarkup(row_width=1)
     for label, key in (("📰 МН (MINSK NEWS)", "mn"), ("🚨 ЧП (Минск ЧП)", "chp"),
-                       ("🖼️ ЛОГО MN", "logo_mn"), ("➖ Без водяного знака", "none"), ("◀️ Назад", "back"), ("❌ Отмена", "cancel")):
+                       ("🖼️ ЛОГО MN", "logo_mn"), ("Вести Минска", "vesti"), ("➖ Без водяного знака", "none"), ("◀️ Назад", "back"), ("❌ Отмена", "cancel")):
         kb.add(InlineKeyboardButton(label, callback_data="cropwm:" + key))
     return kb
 
@@ -4825,9 +4839,9 @@ def _media_watermark_layer(w, h, kind, raised=False):
         x = (w-logo.width)//2
         y = min(max(0, h-logo.height), max(0, round(h*.55-logo.height/2)))
         layer.alpha_composite(logo, (x, max(0,y)))
-    elif kind in ("mn", "chp"):
+    elif kind in ("mn", "chp", "vesti"):
         draw = ImageDraw.Draw(layer)
-        text, font_path = ("MINSK NEWS", FONT_MONTSERRAT_BLACK) if kind == "mn" else ("ЧП Минск", FONT_CHP)
+        text, font_path = ("MINSK NEWS", FONT_MONTSERRAT_BLACK) if kind == "mn" else (("Вести Минска" if kind == "vesti" else "ЧП Минск"), FONT_CHP)
         size = (2 * max(1, round(max(8, min(100, int(w*.085))) / 5))) if kind == "mn" else max(30, min(120, int(w*.10)))
         font = load_font(font_path, size)
         box = draw.textbbox((0,0), text, font=font)
@@ -5073,7 +5087,7 @@ def on_crop_watermark(c):
         st["step"] = "crop_format"
         send_message_with_retry(c.message.chat.id, "Выберите формат:", reply_markup=crop_format_kb())
         return
-    if choice not in ("mn","chp","logo_mn","none"):
+    if choice not in ("mn","chp","logo_mn","vesti","none"):
         return
     job_state = dict(st)
     clear_state(uid)
@@ -5092,9 +5106,9 @@ def on_short_news_shorten(c):
         return
     uid, _, result, originals, watermark, delivered, source_text = job
     action = parts[2]
-    if action not in ("shorten", "rewrite", "mn", "chp", "logo_mn", "none"):
+    if action not in ("shorten", "rewrite", "mn", "chp", "logo_mn", "vesti", "none"):
         return
-    processing = send_message_with_retry(chat_id, '⏳ Начинаю нанесение водяного знака - ожидайте' if action in ("mn", "chp", "logo_mn") else "⏳ Обрабатываю новость…")
+    processing = send_message_with_retry(chat_id, '⏳ Начинаю нанесение водяного знака - ожидайте' if action in ("mn", "chp", "logo_mn", "vesti") else "⏳ Обрабатываю новость…")
     try:
         if action == "shorten":
             current = html.unescape(re.sub(r"</?b>", "", result))
@@ -6415,7 +6429,7 @@ def render_template_video(st, watermark=None):
                         highlight_word=st.get("highlight_word", ""), highlight_color=st.get("highlight_color"),
                         is_yellow=st.get("is_yellow", False), am_lines=st.get("am_lines"))
                     if watermark:
-                        result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn}[watermark](result.getvalue())
+                        result = {"mn": apply_watermark_mn, "chp": apply_watermark_chp, "logo_mn": apply_watermark_logo_mn, "vesti": apply_watermark_vesti}[watermark](result.getvalue())
                     with Image.open(result) as rendered:
                         encoder.stdin.write(rendered.convert("RGB").tobytes())
                     count += 1
@@ -7964,6 +7978,9 @@ def on_photo_or_document(message):
             if wm_type == "mn":
                 result = apply_watermark_mn(photo_bytes)
                 caption = "💧 Водяной знак <b>MINSK NEWS</b> нанесён!"
+            elif wm_type == "vesti":
+                result = apply_watermark_vesti(photo_bytes)
+                caption = None
             elif wm_type == "logo_mn":
                 result = apply_watermark_logo_mn(photo_bytes)
                 caption = "💧 ЛОГО MN нанесён!"
@@ -8154,7 +8171,7 @@ def cmd_start(message):
         f"<b>📝 Основные функции:</b>\n"
         f"• 📝 Оформление постов с фото (7 шаблонов)\n"
         f"• ✨ Улучшение качества фото\n"
-        f"• 💧 Водяные знаки (MINSK NEWS, ЧП Минск, ЛОГО MN)\n"
+        f"• 💧 Водяные знаки (MINSK NEWS, ЧП Минск, Вести Минска, ЛОГО MN)\n"
         f"• 🤖 Текст в ИИ (сокращение до 650 символов)\n"
         f"• 📱 Пост для ТГ (500 символов, заголовок до 150 символов)\n"
         f"• 📱 Пост для Тредс (400 символов, заголовок до 150 символов)\n"
@@ -9186,7 +9203,7 @@ def _all_worker(token,job,keys):
                     media=job['media'] if k in ('MN','CHP','AM') else ([next(x for x in job['media'] if x[0]=='video')] if k=='cover' else job['media'][:1])
                     for n,(kind,value) in enumerate(media,1):
                         if isinstance(value,dict): value=value['file_id']
-                        wm={'МН':'mn','ЧП':'chp'}.get(job['wm'])
+                        wm={'МН':'mn','ЧП':'chp','Вести Минска':'vesti'}.get(job['wm'])
                         if kind=='video' and k in ('MN','CHP','AM','FDR_STORY','FDR_CLASSIC'):
                             data=render_template_video(dict(template=k,title=job['title'],body_raw=job['body'],video_file_id=value,text_position='top' if k=='AM' else job['position'],am_lines=3),watermark=wm)
                             data=_all_video_finish(data,job)
@@ -9196,7 +9213,7 @@ def _all_worker(token,job,keys):
                             raw=_all_frame(value) if kind=='video' else (tg_file_bytes(value) if isinstance(value,str) else value)
                             if k in ('white','black'): data=_all_story(raw,job['title'],job['body'],k=='white')
                             else: data=make_card(raw,job['title'],'MN' if k=='cover' else k,body_text=job['body'],text_position='top' if k in ('AM','cover') else job['position'],am_lines=3).getvalue()
-                            if wm: data={'mn':apply_watermark_mn,'chp':apply_watermark_chp}[wm](data).getvalue()
+                            if wm: data={'mn':apply_watermark_mn,'chp':apply_watermark_chp,'vesti':apply_watermark_vesti}[wm](data).getvalue()
                             sent=send_photo_with_retry(chat,BytesIO(data),caption=label); ext='jpg'
                         if not sent: raise RuntimeError('Telegram send failed')
                         # Retain only Telegram IDs, not video bytes, for optional ZIP.
