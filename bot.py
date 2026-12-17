@@ -216,6 +216,10 @@ if not _ALLOWED_IDS:
     logger.warning('No allowed Telegram IDs configured; access is closed')
 _original_process_updates = bot.process_new_updates
 def _restricted_updates(updates):
+    # Acknowledge every received update, including filtered events.
+    # TeleBot otherwise advances its cursor only for accepted updates.
+    if updates:
+        bot.last_update_id = max(bot.last_update_id, max(u.update_id for u in updates))
     accepted = []
     for update in updates:
         event = getattr(update, 'message', None) or getattr(update, 'callback_query', None)
@@ -9348,7 +9352,7 @@ for _timed_name in ("tg_file_bytes", "make_card", "render_template_video", "send
     globals()[_timed_name] = _timed_operation(globals()[_timed_name])
 
 if __name__ == "__main__":
-    logger.info("Starting bot... BUILD native-dispatch-20261217")
+    logger.info("Starting bot... BUILD update-offset-fix-20261217")
     try:
         download_fonts()
         ensure_fonts()
@@ -9377,7 +9381,7 @@ if __name__ == "__main__":
             failure = None
             try:
                 logger.info("Starting Telegram polling")
-                bot.polling(non_stop=False, timeout=15, long_polling_timeout=10, interval=0)
+                bot.polling(non_stop=False, timeout=20, long_polling_timeout=10, interval=0.1)
             except Exception as exc:
                 failure = exc
             if _shutdown_requested.is_set():
