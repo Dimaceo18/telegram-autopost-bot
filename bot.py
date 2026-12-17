@@ -9412,6 +9412,73 @@ def process_album_with_media(uid, media_group_id, chat_id, is_repost=False):
         if not still_pending:
             _receipt_finish((chat_id, str(media_group_id).rsplit(":", 1)[-1]))
 
+# Independent user lanes: preserve each user's conversation order while other
+# users continue working. Telegram polling and receipt notifications stay separate.
+from collections import deque as _LaneDeque
+_lane_pool = _ReceiptExecutor(max_workers=8, thread_name_prefix="user-work")
+_lane_lock = threading.Lock()
+_lanes = {}
+_original_exec_task = bot._exec_task
+
+def _lane_drain(uid):
+    while True:
+        with _lane_lock:
+            queue = _lanes.get(uid)
+            if not queue:
+                _lanes.pop(uid, None)
+                return
+            task, args, kwargs, queued, label = queue.popleft()
+        started = time.monotonic()
+        logger.info("WORK start uid=%s action=%s queue=%.2fs", uid, label, started-queued)
+        try:
+            task(*args, **kwargs)
+        except Exception:
+            logger.exception("WORK failed uid=%s action=%s", uid, label)
+        finally:
+            logger.info("WORK done uid=%s action=%s elapsed=%.2fs", uid, label, time.monotonic()-started)
+
+def _lane_exec_task(task, *args, **kwargs):
+    # TeleBot passes the message/callback as the first argument of its handler task.
+    event = args[0] if args else kwargs.get("message")
+    actor = getattr(event, "from_user", None)
+    if actor is None or actor.id not in _ALLOWED_IDS:
+        return _original_exec_task(task, *args, **kwargs)
+    # Album collection already has its own concurrency and quiet-period logic.
+    if getattr(event, "media_group_id", None):
+        return _original_exec_task(task, *args, **kwargs)
+    uid = actor.id
+    data = getattr(event, "data", None)
+    label = str(data).split(":", 1)[0] if data else getattr(event, "content_type", "event")
+    with _lane_lock:
+        busy = uid in _lanes
+        queue = _lanes.setdefault(uid, _LaneDeque())
+        queue.append((task, args, kwargs, time.monotonic(), label))
+        depth = len(queue)
+        if not busy:
+            _lane_pool.submit(_lane_drain, uid)
+    logger.info("WORK queued uid=%s action=%s depth=%s", uid, label, depth)
+    if busy and data and getattr(event, "id", None):
+        # Do not block polling on Telegram acknowledgement.
+        _receipt_pool.submit(safe_answer_callback_query, event.id, "В очереди, выполняю предыдущую команду")
+    elif busy and getattr(event, "chat", None) and not getattr(event, "media_group_id", None):
+        if getattr(event, "content_type", None) == "text" and not getattr(event, "forward_origin", None):
+            _receipt_pool.submit(bot.send_message, event.chat.id, "⏳ Запрос получен. Выполняю предыдущую команду.", timeout=5)
+
+bot._exec_task = _lane_exec_task
+
+# Log incoming updates before any handler or network download.
+_previous_restricted_updates = bot.process_new_updates
+def _logged_updates(updates):
+    for update in updates:
+        event = getattr(update, "callback_query", None) or getattr(update, "message", None)
+        actor = getattr(event, "from_user", None)
+        if actor and actor.id in _ALLOWED_IDS:
+            data = getattr(event, "data", None)
+            logger.info("INPUT uid=%s update=%s kind=%s", actor.id, update.update_id,
+                        str(data).split(":", 1)[0] if data else getattr(event, "content_type", "event"))
+    return _previous_restricted_updates(updates)
+bot.process_new_updates = _logged_updates
+
 if __name__ == "__main__":
     logger.info("Starting bot... BUILD all-in-one-menu-fix-20261215")
     try:
