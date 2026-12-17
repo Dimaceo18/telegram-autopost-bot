@@ -8417,8 +8417,8 @@ def _outro_render(src, dst, folder, watermark=None):
         t=frame/25
         image=Image.new('RGB',(w,h),'black'); draw=ImageDraw.Draw(image)
         reveal=min(1,t/.32); reveal=1-(1-reveal)**3
-        if watermark in ('mn','chp'):
-            centered(draw,'MINSK NEWS' if watermark=='mn' else 'ЧП Минск',font(18),cx,cy-u(103), (153,153,153))
+        if watermark in ('mn','chp','vesti'):
+            centered(draw,{'mn':'MINSK NEWS','chp':'ЧП Минск','vesti':'Вести Минска'}[watermark],font(18),cx,cy-u(103), (153,153,153))
         half=u(135)*reveal
         if half>=1:
             draw.rounded_rectangle((cx-half,cy-u(67),cx+half,cy-u(12)),radius=min(u(6),int(half)),fill='white')
@@ -8485,6 +8485,7 @@ def _start_manual_outro(uid, chat, file_id, caption='', size=None):
     user_state[uid] = {'step': 'waiting_outro_brand', 'outro_token': token, 'outro_file': file_id, 'outro_caption': caption, 'outro_size': size}
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(InlineKeyboardButton('МН', callback_data='outrobrand:'+token+':mn'), InlineKeyboardButton('ЧП', callback_data='outrobrand:'+token+':chp'))
+    kb.add(InlineKeyboardButton('Вести Минска', callback_data='outrobrand:'+token+':vesti'))
     kb.add(InlineKeyboardButton('Отмена', callback_data='outrobrand:'+token+':cancel'))
     send_message_with_retry(chat, 'Выбери водяной знак для концовки:', reply_markup=kb)
 
@@ -8493,7 +8494,7 @@ def on_outro_brand(c):
     uid, chat = c.from_user.id, c.message.chat.id
     _, token, brand = c.data.split(':', 2)
     st = user_state.get(uid) or {}
-    if uid not in _ALLOWED_IDS or uid != chat or st.get('step') != 'waiting_outro_brand' or st.get('outro_token') != token or brand not in ('mn','chp','cancel'):
+    if uid not in _ALLOWED_IDS or uid != chat or st.get('step') != 'waiting_outro_brand' or st.get('outro_token') != token or brand not in ('mn','chp','vesti','cancel'):
         safe_answer_callback_query(c.id, 'Выбор устарел'); return
     safe_answer_callback_query(c.id)
     if brand == 'cancel':
@@ -9201,7 +9202,7 @@ def _all_video_finish(data,job):
             silent=os.path.join(d,'silent.mp4')
             subprocess.run(['ffmpeg','-y','-v','error','-i',src,'-map','0:v:0','-c:v','copy','-an',silent],check=True,timeout=120,capture_output=True); src=silent
         if job['outro']!='нет':
-            _outro_render(src,dst,d,watermark={'МН':'mn','ЧП':'chp'}[job['outro']]); src=dst
+            _outro_render(src,dst,d,watermark={'МН':'mn','ЧП':'chp','Вести Минска':'vesti'}[job['outro']]); src=dst
         with open(src,'rb') as f: return f.read()
 
 def _all_worker(token,job,keys):
@@ -9312,7 +9313,7 @@ def on_all_job(c):
         elif action=='all': job['selected']=[] if job['selected']==job['available'] else job['available'][:]
         elif action=='position': job['position']='bottom' if job['position']=='top' else 'top'
         elif action in ('wm','outro','sound'):
-            vals=['оригинал','без звука'] if action=='sound' else ['нет','МН','ЧП']; job[action]=vals[(vals.index(job[action])+1)%len(vals)]
+            vals=['оригинал','без звука'] if action=='sound' else ['нет','МН','ЧП','Вести Минска']; job[action]=vals[(vals.index(job[action])+1)%len(vals)]
         else: safe_answer_callback_query(c.id); return
         job['time']=time.time(); safe_answer_callback_query(c.id)
         try: bot.edit_message_reply_markup(uid,c.message.message_id,reply_markup=_all_keyboard(token,job))
