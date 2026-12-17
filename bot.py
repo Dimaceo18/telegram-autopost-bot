@@ -218,6 +218,8 @@ def _restricted_updates(updates):
         chat = getattr(getattr(event, 'message', event), 'chat', None)
         if actor and actor.id in _ALLOWED_IDS and chat and chat.type == 'private':
             accepted.append(update)
+            if getattr(update, "message", None):
+                _receipt_start(update.message)
         elif getattr(update, 'callback_query', None):
             try: bot.answer_callback_query(update.callback_query.id, 'Доступ запрещён', show_alert=True)
             except Exception: pass
@@ -3112,13 +3114,21 @@ def run_http_server():
 # =========================
 _album_lock = threading.RLock()
 _album_timers = {}
-ALBUM_QUIET_SECONDS = 5.0
+ALBUM_QUIET_SECONDS = 1.5
 
 def _receive_album_item(message, uid, is_repost=False):
     """Collect an album safely: concurrent Telegram handlers cannot pop each other's data."""
     key = f"{message.chat.id}:{uid}:{message.media_group_id}"
     file_id = message.photo[-1].file_id if message.photo else None
     media_type = "photo" if file_id else "video"
+    with _album_lock:
+        album = user_album_cache.setdefault(key, {"photos": [], "videos": [], "caption": "", "chat_id": message.chat.id, "received": 0, "failures": 0, "pending": 0})
+        album["pending"] += 1
+        timer = _album_timers.pop(key, None)
+        if timer is not None:
+            timer.cancel()
+        if message.caption and not album["caption"]:
+            album["caption"] = message.caption
     item = None
     failure = False
     try:
@@ -3142,6 +3152,7 @@ def _receive_album_item(message, uid, is_repost=False):
     with _album_lock:
         album = user_album_cache.setdefault(key, {"photos": [], "videos": [], "caption": "",
                                                      "chat_id": message.chat.id, "received": 0, "failures": 0})
+        album["pending"] -= 1
         album["received"] += 1
         if message.caption and not album["caption"]:
             album["caption"] = message.caption
@@ -3152,6 +3163,9 @@ def _receive_album_item(message, uid, is_repost=False):
         timer = _album_timers.pop(key, None)
         if timer is not None:
             timer.cancel()
+        if album["pending"]:
+            return
+        album["quiet_until"] = time.monotonic() + ALBUM_QUIET_SECONDS
         timer = threading.Timer(ALBUM_QUIET_SECONDS, _finalize_album_safe,
                                 args=(uid, key, message.chat.id, is_repost))
         timer.daemon = True
@@ -3178,6 +3192,9 @@ def _finalize_album_safe(uid, media_group_id, chat_id, is_repost=False):
 def process_album_with_media(uid: int, media_group_id: str, chat_id: int, is_repost: bool = False):
     # One collector per album, finalized only after a quiet period.
     with _album_lock:
+        current = user_album_cache.get(media_group_id)
+        if current and (current.get("pending", 0) or time.monotonic() + 0.01 < current.get("quiet_until", 0)):
+            return
         album_data = user_album_cache.pop(media_group_id, None)
         _album_timers.pop(media_group_id, None)
     if album_data is None:
@@ -9333,6 +9350,67 @@ def _timed_operation(fn):
     return wrapped
 for _timed_name in ("tg_file_bytes", "make_card", "render_template_video", "send_photo_with_retry", "send_video_with_retry", "send_media_group_with_retry"):
     globals()[_timed_name] = _timed_operation(globals()[_timed_name])
+
+# Lightweight receipt notifications run independently of rendering workers.
+from concurrent.futures import ThreadPoolExecutor as _ReceiptExecutor
+_receipt_pool = _ReceiptExecutor(max_workers=4, thread_name_prefix="receipt")
+_receipt_lock = threading.Lock()
+_receipts = {}
+def _receipt_key(m):
+    return (m.chat.id, str(getattr(m, "media_group_id", None) or m.message_id))
+def _receipt_start(m):
+    if m.content_type not in ("photo", "video", "document") and not (getattr(m, "forward_origin", None) or getattr(m, "forward_from", None) or getattr(m, "forward_from_chat", None)):
+        return
+    key = _receipt_key(m)
+    with _receipt_lock:
+        if key in _receipts:
+            return
+        # Bound retained entries; stale notifications are cleaned up as well.
+        if len(_receipts) >= 128:
+            return
+        def notify():
+            try:
+                return bot.send_message(m.chat.id, "⏳ Альбом получен. Собираю материалы…" if getattr(m, "media_group_id", None) else "⏳ Пост получен. Подготавливаю материалы…", timeout=5)
+            except Exception:
+                logger.warning("Receipt notification failed", exc_info=True)
+        _receipts[key] = _receipt_pool.submit(notify)
+    timer = threading.Timer(180, _receipt_finish, args=(key,))
+    timer.daemon = True
+    timer.start()
+def _receipt_finish(key):
+    with _receipt_lock:
+        future = _receipts.pop(key, None)
+    if future is None:
+        return
+    def cleanup(f):
+        try:
+            msg = f.result()
+            if msg:
+                _receipt_pool.submit(safe_delete_message, msg.chat.id, msg.message_id)
+        except Exception:
+            logger.debug("Receipt cleanup skipped", exc_info=True)
+    future.add_done_callback(cleanup)
+def _receipt_handler(fn):
+    @_timing_functools.wraps(fn)
+    def wrapped(message, *args, **kwargs):
+        try:
+            return fn(message, *args, **kwargs)
+        finally:
+            if not getattr(message, "media_group_id", None):
+                _receipt_finish(_receipt_key(message))
+    return wrapped
+# Wrap registered handlers, not their names alone (TeleBot stores callable references).
+for _handler in bot.message_handlers:
+    _handler["function"] = _receipt_handler(_handler["function"])
+_original_album_process = process_album_with_media
+def process_album_with_media(uid, media_group_id, chat_id, is_repost=False):
+    try:
+        return _original_album_process(uid, media_group_id, chat_id, is_repost)
+    finally:
+        with _album_lock:
+            still_pending = media_group_id in user_album_cache
+        if not still_pending:
+            _receipt_finish((chat_id, str(media_group_id).rsplit(":", 1)[-1]))
 
 if __name__ == "__main__":
     logger.info("Starting bot... BUILD all-in-one-menu-fix-20261215")
