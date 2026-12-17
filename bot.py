@@ -1525,7 +1525,6 @@ def make_card_chp(photo_bytes: bytes, title_text: str, text_position: str = TEXT
     img = Image.open(BytesIO(photo_bytes)).convert("RGB")
     img = crop_to_4x5(img)
     img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    img = template_brightness(img, 0.85)
     if text_position == TEXT_POSITION_TOP:
         img = apply_top_gradient(img, height_pct=CHP_GRADIENT_PCT, max_alpha=220)
     else:
@@ -6420,7 +6419,7 @@ def _fast_news_video(st):
     Image.new("RGB", (w,h), "black").save(blank, "PNG")
     renderer = make_card_chp if tpl == "CHP" else make_card_mn
     text_mask = renderer(blank.getvalue(), st.get("title", ""), pos, _return_image=True).convert("L")
-    factor, pct, maximum = (0.85, CHP_GRADIENT_PCT, 220) if tpl == "CHP" else (0.55, CHP_GRADIENT_PCT*0.75, 165)
+    factor, pct, maximum = (1.0, CHP_GRADIENT_PCT, 220) if tpl == "CHP" else (0.55, CHP_GRADIENT_PCT*0.75, 165)
     gh = int(h*pct)
     values = []
     for y in range(h):
