@@ -284,6 +284,7 @@ def repost_action_kb():
         ("📝 Оформить пост", "design"),
         ("⚡ Оформить всё", "all"),
         ("⚡ Сделать короткую новость", "short_news"),
+        ("📱 Оформить сторис", "story"),
         ("💧 Водяной знак", "watermark"),
         ("🎬 Сделать видео из альбома", "make_album_video"),
         ("🖼 Сделать слайд-шоу", "slideshow"),
@@ -5205,6 +5206,11 @@ def on_repost_action(c):
             send_message_with_retry(c.message.chat.id, "Не удалось открыть комплексное оформление. Отправь пост повторно.")
         return
 
+    if action == "story":
+        safe_answer_callback_query(c.id)
+        _story_open(uid, c.message.chat.id, st)
+        return
+
     if action == "short_news":
         original_text = (st.get("original_text") or "").strip()
         if not original_text:
@@ -8553,7 +8559,7 @@ _all_jobs = {}
 _all_preferences = {}
 _all_lock = threading.RLock()
 _all_slot = threading.Lock()
-_all_labels = {'MN':'Пост МН','CHP':'Пост ЧП ВМ','AM':'Пост АМ','white':'Сторис Instagram (белая)','black':'Сторис Instagram (чёрная)','FDR_STORY':'Сторис Фидер · Digital','FDR_CLASSIC':'Сторис Фидер · белая','cover':'Обложка Reels','news':'Короткая новость','seo':'Статья Fider.by'}
+_all_labels = {'MN':'Пост МН','CHP':'Пост ЧП ВМ','AM':'Пост АМ','white':'Сторис Instagram (белая)','FDR_STORY':'Сторис Фидер · Digital','FDR_CLASSIC':'Сторис Фидер · белая','cover':'Обложка Reels','news':'Короткая новость','seo':'Статья Fider.by'}
 
 def _all_keyboard(token, job, done=False):
     kb=InlineKeyboardMarkup(row_width=1)
@@ -8739,21 +8745,14 @@ def _insta_normalize_lists (text :str )->str :
 
     return '\n'.join (out ).strip ()
 
-def _insta_apply_photo_effect (image :Image .Image )->Image .Image :
-    if image .mode !='RGB':
-        image =image .convert ('RGB')
-    image =ImageEnhance .Color (image ).enhance (1.05 )
-    pixels =list (image .getdata ())
-    noisy =[]
-    for (r ,g ,b )in pixels :
-        noisy .append ((
-        max (0 ,min (255 ,r +random .randint (-12 ,12 ))),
-        max (0 ,min (255 ,g +random .randint (-12 ,12 ))),
-        max (0 ,min (255 ,b +random .randint (-12 ,12 ))),
-        ))
-    out =Image .new ('RGB',image .size )
-    out .putdata (noisy )
-    return out 
+def _insta_apply_photo_effect(image: Image.Image) -> Image.Image:
+    # Same effect as the original: 5% saturation and independent RGB noise.
+    # NumPy avoids millions of Python tuples on Render.
+    image = ImageEnhance.Color(image.convert("RGB")).enhance(1.05)
+    pixels = np.asarray(image, dtype=np.int16)
+    noise = np.random.default_rng().integers(-12, 13, size=pixels.shape, dtype=np.int16)
+    return Image.fromarray(np.clip(pixels + noise, 0, 255).astype(np.uint8))
+
 
 def _insta_fit_photo (photo :Image .Image ,tw :int ,th :int )->Image .Image :
     pr =photo .width /photo .height 
@@ -9138,11 +9137,11 @@ def _fider_classic_canvas(title, content, rubric, highlight_words, theme, photo_
     draw.rectangle([50, LINE_TOP, _fc_W - 50, LINE_TOP + _fc_LINE_HEIGHT], fill='#6C3CE1')
 
     text_y = LINE_TOP + _fc_LINE_HEIGHT + _fc_TEXT_TOP_OFFSET
-    available_text_height = _fc_H - text_y - (50 if reserve_link else 12)
+    available_text_height = _fc_H - text_y - (round(_fc_H * 0.10) if reserve_link else 12)
     if content and content != "Текст отсутствует":
         paragraphs = [p.strip() for p in content.split('\n\n') if p.strip()]
     else:
-        paragraphs = ["Текст отсутствует"]
+        paragraphs = []
 
     text_font_size = 34
     wrapped_paragraphs = []
@@ -9190,11 +9189,11 @@ def make_card_fdr_classic(photo_bytes,title,body):
         canvas=_fider_classic_canvas(strip_html_tags(title or ''),strip_html_tags(body or ''),'НОВОСТИ',[], 'light',photo_path=im,reserve_link=False)
     out=BytesIO(); canvas.resize((720,1280),Image.Resampling.LANCZOS).save(out,'JPEG',quality=94); out.seek(0); return out
 
-def _all_story(raw, title, body, white):
+def _all_story(raw, title, body):
     with tempfile.TemporaryDirectory(prefix="insta_story_") as d:
         path=os.path.join(d,"photo.jpg")
         with open(path,"wb") as f: f.write(raw)
-        result=_insta_generate_story_insta(path, _insta_remove_emojis(strip_html_tags(title)), _insta_normalize_lists(_insta_remove_emojis(strip_html_tags(body))), theme="light" if white else "dark", reserve_link=True)
+        result=_insta_generate_story_insta(path, _insta_remove_emojis(strip_html_tags(title)), _insta_normalize_lists(_insta_remove_emojis(strip_html_tags(body))), theme="light", reserve_link=True)
         if isinstance(result, Image.Image):
             im=result
         else:
@@ -9202,6 +9201,275 @@ def _all_story(raw, title, body, white):
                 with Image.open(result) as opened: im=opened.copy()
             finally: os.remove(result)
         out=BytesIO(); im.save(out,"JPEG",quality=95); return out.getvalue()
+
+
+# =========================
+# ОФОРМИТЬ СТОРИС — только белые версии из Stories-бота
+# =========================
+_story_jobs = {}
+_story_lock = threading.RLock()
+_story_labels = {"insta": "Инста-дизайн", "classic": "Фидер"}
+_story_ttl = 1800
+
+def _story_clean_text(text):
+    text = html.unescape(strip_html_tags(text or ""))
+    text = text.replace("**", "").replace("__", "")
+    return _insta_normalize_lists(_insta_remove_emojis(text))
+
+def _story_keyboard(token, job):
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("📸 Инста-дизайн · белый", callback_data=f"storyjob:{token}:insta"))
+    kb.add(InlineKeyboardButton("💜 Фидер · белый", callback_data=f"storyjob:{token}:classic"))
+    kb.add(InlineKeyboardButton("📱 Оба варианта", callback_data=f"storyjob:{token}:both"))
+    kb.add(InlineKeyboardButton("🔗 Место для ссылки: " + ("да" if job["reserve"] else "нет"),
+                                callback_data=f"storyjob:{token}:link"))
+    if len(job["media"]) > 1:
+        kb.add(InlineKeyboardButton("Медиа: " + ("все" if job["all_media"] else "первое"),
+                                    callback_data=f"storyjob:{token}:media"))
+    return kb
+
+def _story_open(uid, chat, st):
+    if uid not in _ALLOWED_IDS or uid != chat:
+        return
+    media = [(kind, value) for kind, value in _short_news_media(st)
+             if kind in ("photo", "video") and value]
+    if not media:
+        send_message_with_retry(chat, "Для сторис нужно фото или видео. Перешли пост с медиа.")
+        return
+    raw = (st.get("original_text") or "").strip()
+    if raw:
+        title, body = split_title_and_body(raw)
+    else:
+        title, body = st.get("title") or "", st.get("body_raw") or ""
+    title, body = _story_clean_text(title), _story_clean_text(body)
+    if not title:
+        send_message_with_retry(chat, "Для сторис нужен заголовок. Перешли фото или видео с текстом новости.")
+        return
+    token = _all_uuid.uuid4().hex[:12]
+    job = dict(uid=uid, chat=chat, media=media, title=title, body=body,
+               reserve=False, all_media=False, busy=False, created=time.monotonic())
+    with _story_lock:
+        for key, old in list(_story_jobs.items()):
+            if not old["busy"] and time.monotonic() - old["created"] > _story_ttl:
+                _story_jobs.pop(key, None)
+        while len(_story_jobs) >= 12:
+            key = next((k for k, item in _story_jobs.items() if not item["busy"]), None)
+            if key is None:
+                break
+            _story_jobs.pop(key)
+        if len(_story_jobs) < 12:
+            _story_jobs[token] = job
+        else:
+            token = None
+    if not token:
+        send_message_with_retry(chat, "Сейчас обрабатываются другие сторис. Попробуй немного позже.")
+        return
+    send_message_with_retry(chat, "📱 Выбери оформление сторис:", reply_markup=_story_keyboard(token, job))
+
+def _story_canvas(path, title, body, style, reserve=False, video=False):
+    """Reuse the imported reference layouts, with a white background only."""
+    if style == "insta":
+        im = _insta_generate_story_insta(path, title, body, theme="light", reserve_link=reserve)
+        return im.convert("RGB"), _insta_I_PHOTO_HEIGHT
+    if style == "classic":
+        # The source has a purple rubric and dividing line on white.
+        # Compose the footer in exactly the same way for stills and video.
+        if video:
+            layout = _fider_classic_canvas(title, body, "НОВОСТИ", [], "light",
+                                           transparent_top=True, reserve_link=reserve)
+            im = Image.new("RGBA", layout.size, "white")
+            im.alpha_composite(layout)
+        else:
+            im = _fider_classic_canvas(title, body, "НОВОСТИ", [], "light",
+                                       photo_path=path, reserve_link=reserve)
+        im = im.convert("RGB").resize((STORY_W, STORY_H), Image.Resampling.LANCZOS)
+        return im, round(_fc_PHOTO_HEIGHT * STORY_H / _fc_H)
+    raise ValueError("Неизвестный шаблон сторис")
+
+def _story_photo(src, title, body, style, reserve):
+    # Reject corrupt images rather than returning a dummy photo placeholder.
+    with Image.open(src) as check:
+        check.verify()
+    canvas, _ = _story_canvas(src, title, body, style, reserve)
+    out = BytesIO()
+    canvas.save(out, "JPEG", quality=95)
+    out.seek(0)
+    return out
+
+def _story_video(src, dest, title, body, style, reserve, workdir):
+    """15 fps, original audio, maximum 60 seconds like the source bot."""
+    if style == "insta":
+        placeholder = os.path.join(workdir, "story_placeholder.png")
+        Image.new("RGB", (STORY_W, _insta_I_PHOTO_HEIGHT), "white").save(placeholder)
+    else:
+        placeholder = None
+    canvas, photo_h = _story_canvas(placeholder, title, body, style, reserve, video=True)
+    # Stack the fixed text block below the real video: no per-frame Pillow work.
+    footer = os.path.join(workdir, "story_footer.png")
+    canvas.crop((0, photo_h, STORY_W, STORY_H)).save(footer, "PNG")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        import imageio_ffmpeg
+        ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+    # Limit the complete container to the actual video duration: short audio
+    # tracks must not cut off the picture or extend it with padded silence.
+    limit = 60.0
+    known_duration = False
+    try:
+        import json
+        probe = json.loads(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=duration:format=duration", "-of", "json", src],
+            timeout=10))
+        for value in (probe.get("streams", [{}])[0].get("duration"),
+                      probe.get("format", {}).get("duration")):
+            try:
+                duration = float(value)
+                if 0 < duration < float("inf"):
+                    limit = min(60.0, duration)
+                    known_duration = True
+                    break
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        logger.warning("STORY: duration unavailable, using up to 60 seconds")
+    filters = (
+        f"[0:v]trim=duration={limit},setpts=PTS-STARTPTS,"
+        f"scale={STORY_W}:{photo_h}:force_original_aspect_ratio=increase,"
+        f"crop={STORY_W}:{photo_h},setsar=1,fps=15,format=yuv420p[clip];"
+        f"[1:v]setsar=1,format=yuv420p[footer];"
+        f"[clip][footer]vstack=inputs=2:shortest=1[outv]"
+    )
+    cmd = [ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+           "-filter_complex_threads", "1", "-threads", "1", "-i", src,
+           "-loop", "1", "-framerate", "15", "-i", footer,
+           "-filter_complex", filters, "-map", "[outv]", "-map", "0:a?",
+           "-t", str(limit)] + ([] if known_duration else ["-shortest", "-af", "apad"]) + [
+           "-c:v", "libx264",
+           "-preset", "ultrafast", "-crf", "27", "-threads", "1",
+           "-maxrate", "1800k", "-bufsize", "3600k", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dest]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    if result.returncode or not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+        logger.error("STORY video render failed: %s", result.stderr[-1500:])
+        raise RuntimeError("Не удалось обработать видео")
+    return dest
+
+def _story_worker(token, job, styles, reserve, all_media):
+    chat = job["chat"]
+    errors = 0
+    sent_count = 0
+    media = job["media"] if all_media else job["media"][:1]
+    total = len(media) * len(styles)
+    try:
+        # Keep downloads and encodes off Telegram's polling/handler threads.
+        with tempfile.TemporaryDirectory(prefix="repost_story_") as tmp:
+            for n, (kind, value) in enumerate(media, 1):
+                src = os.path.join(tmp, "input.mp4" if kind == "video" else "input.jpg")
+                try:
+                    if isinstance(value, dict):
+                        value = value["file_id"]
+                    raw = tg_file_bytes(value) if isinstance(value, str) else value
+                    if not raw:
+                        raise ValueError("Пустой медиафайл")
+                    with open(src, "wb") as f:
+                        f.write(raw)
+                    del raw
+                except Exception:
+                    logger.exception("STORY download failed uid=%s media=%s", chat, n)
+                    errors += len(styles)
+                    send_message_with_retry(chat, f"⚠️ Не удалось скачать медиа {n}. Если это большое видео, сначала сожми его через конвертер.")
+                    continue
+                try:
+                    for style in styles:
+                        label = _story_labels[style]
+                        caption = label if len(media) == 1 else f"{label} · {n}/{len(media)}"
+                        try:
+                            if kind == "video":
+                                dest = os.path.join(tmp, "output.mp4")
+                                _story_video(src, dest, job["title"], job["body"], style, reserve, tmp)
+                                with open(dest, "rb") as f:
+                                    sent = send_video_with_retry(chat, f, caption=caption,
+                                                                 width=STORY_W, height=STORY_H)
+                                os.remove(dest)
+                            else:
+                                photo = _story_photo(src, job["title"], job["body"], style, reserve)
+                                sent = send_photo_with_retry(chat, photo, caption=caption)
+                            if not sent:
+                                raise RuntimeError("Telegram send failed")
+                            sent_count += 1
+                        except Exception:
+                            errors += 1
+                            logger.exception("STORY render failed uid=%s style=%s", chat, style)
+                            send_message_with_retry(chat, f"⚠️ Не удалось оформить: {caption}.")
+                finally:
+                    if os.path.isfile(src):
+                        os.remove(src)
+        if errors:
+            send_message_with_retry(chat, f"Готово: {sent_count} из {total}. Можно выбрать другой вариант в меню.")
+    except Exception:
+        logger.exception("STORY worker failed uid=%s", chat)
+        try:
+            send_message_with_retry(chat, "Не удалось завершить оформление сторис. Попробуй ещё раз.")
+        except Exception:
+            pass
+    finally:
+        with _story_lock:
+            job["busy"] = False
+            job["created"] = time.monotonic()
+        _all_slot.release()
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith("storyjob:"))
+def on_story_job(c):
+    parts = c.data.split(":")
+    if len(parts) != 3:
+        safe_answer_callback_query(c.id)
+        return
+    _, token, action = parts
+    uid, chat = c.from_user.id, c.message.chat.id
+    error = None
+    with _story_lock:
+        job = _story_jobs.get(token)
+        if not job or job["uid"] != uid or job["chat"] != chat or uid not in _ALLOWED_IDS or uid != chat:
+            error = "Меню устарело. Перешли пост заново."
+        elif time.monotonic() - job["created"] > _story_ttl and not job["busy"]:
+            error = "Меню устарело. Перешли пост заново."
+        elif job["busy"]:
+            error = "Сторис уже обрабатываются."
+        elif action in ("link", "media"):
+            key = "reserve" if action == "link" else "all_media"
+            job[key] = not job[key]
+            job["created"] = time.monotonic()
+        elif action in ("insta", "classic", "both"):
+            if not _all_slot.acquire(False):
+                error = "Сейчас готовится другой комплект. Попробуй чуть позже."
+            else:
+                job["busy"] = True
+                job["created"] = time.monotonic()
+                reserve, all_media = job["reserve"], job["all_media"]
+        else:
+            error = "Неизвестное действие."
+    if error:
+        safe_answer_callback_query(c.id, error)
+        return
+    if action in ("link", "media"):
+        safe_answer_callback_query(c.id)
+        try:
+            bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=_story_keyboard(token, job))
+        except Exception:
+            logger.exception("STORY menu edit failed")
+        return
+    styles = tuple(_story_labels) if action == "both" else (action,)
+    try:
+        safe_answer_callback_query(c.id)
+        send_message_with_retry(chat, "⏳ Начинаю оформление сторис — ожидайте.")
+        threading.Thread(target=_story_worker, args=(token, job, styles, reserve, all_media), daemon=True).start()
+    except Exception:
+        with _story_lock:
+            job["busy"] = False
+        _all_slot.release()
+        logger.exception("STORY worker start failed")
+
 
 async def _all_seo(text):
     if not DEEPSEEK_API_KEY: raise RuntimeError('DeepSeek не настроен')
@@ -9266,7 +9534,7 @@ def _all_worker(token,job,keys):
                             sent=send_video_with_retry(chat,data,caption=label,width=w,height=h); ext='mp4'
                         else:
                             raw=_all_frame(value) if kind=='video' else (tg_file_bytes(value) if isinstance(value,str) else value)
-                            if k in ('white','black'): data=_all_story(raw,job['title'],job['body'],k=='white')
+                            if k == 'white': data=_all_story(raw,job['title'],job['body'])
                             else: data=make_card(raw,job['title'],'MN' if k=='cover' else k,body_text=job['body'],text_position='top' if k in ('AM','cover') else job['position'],am_lines=3).getvalue()
                             if wm: data={'mn':apply_watermark_mn,'chp':apply_watermark_chp,'vesti':apply_watermark_vesti}[wm](data).getvalue()
                             sent=send_photo_with_retry(chat,BytesIO(data),caption=label); ext='jpg'
