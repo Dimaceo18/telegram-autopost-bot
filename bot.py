@@ -9699,21 +9699,23 @@ def _all_worker(token,job,keys):
                     for n,(kind,value) in enumerate(media,1):
                         if isinstance(value,dict): value=value['file_id']
                         wm={'МН':'mn','ЧП':'chp','Вести Минска':'vesti'}.get(job['wm'])
-                        if kind=='video' and k in ('MN','CHP','AM','FDR_STORY','FDR_CLASSIC'):
-                            data=render_template_video(dict(template=k,title=job['title'],body_raw=job['body'],video_file_id=value,text_position='top' if k=='AM' else job['position'],am_lines=3),watermark=wm)
-                            data=_all_video_finish(data,job)
-                            w,h=(STORY_W,STORY_H) if k in ('FDR_STORY','FDR_CLASSIC') else (TARGET_W,TARGET_H)
-                            sent=send_video_with_retry(chat,data,caption=label,width=w,height=h); ext='mp4'
-                        else:
-                            raw=_all_frame(value) if kind=='video' else (tg_file_bytes(value) if isinstance(value,str) else value)
-                            if k == 'white': data=_all_story(raw,job['title'],job['body'])
-                            else: data=make_card(raw,job['title'],'MN' if k=='cover' else k,body_text=job['body'],text_position='top' if k in ('AM','cover') else job['position'],am_lines=3).getvalue()
-                            if wm: data={'mn':apply_watermark_mn,'chp':apply_watermark_chp,'vesti':apply_watermark_vesti}[wm](data).getvalue()
-                            sent=send_photo_with_retry(chat,BytesIO(data),caption=label); ext='jpg'
-                        if not sent: raise RuntimeError('Telegram send failed')
-                        # Retain only Telegram IDs, not video bytes, for optional ZIP.
-                        fid=sent.video.file_id if ext=='mp4' else sent.photo[-1].file_id
-                        records.append((f'{k}_{n}.{ext}',fid))
+                        for lines in ((3, 4) if k=='AM' else (None,)):
+                            variant_label=f'{label} · {lines} строки' if k=='AM' else label
+                            if kind=='video' and k in ('MN','CHP','AM','FDR_STORY','FDR_CLASSIC'):
+                                data=render_template_video(dict(template=k,title=job['title'],body_raw=job['body'],video_file_id=value,text_position='top' if k=='AM' else job['position'],am_lines=lines),watermark=wm)
+                                data=_all_video_finish(data,job)
+                                w,h=(STORY_W,STORY_H) if k in ('FDR_STORY','FDR_CLASSIC') else (TARGET_W,TARGET_H)
+                                sent=send_video_with_retry(chat,data,caption=variant_label,width=w,height=h); ext='mp4'
+                            else:
+                                raw=_all_frame(value) if kind=='video' else (tg_file_bytes(value) if isinstance(value,str) else value)
+                                if k == 'white': data=_all_story(raw,job['title'],job['body'])
+                                else: data=make_card(raw,job['title'],'MN' if k=='cover' else k,body_text=job['body'],text_position='top' if k in ('AM','cover') else job['position'],am_lines=lines).getvalue()
+                                if wm: data={'mn':apply_watermark_mn,'chp':apply_watermark_chp,'vesti':apply_watermark_vesti}[wm](data).getvalue()
+                                sent=send_photo_with_retry(chat,BytesIO(data),caption=variant_label); ext='jpg'
+                            if not sent: raise RuntimeError('Telegram send failed')
+                            # Retain only Telegram IDs, not video bytes, for optional ZIP.
+                            fid=sent.video.file_id if ext=='mp4' else sent.photo[-1].file_id
+                            records.append((f'{k}_{lines}_{n}.{ext}' if k=='AM' else f'{k}_{n}.{ext}',fid))
                 job['results'][k]=records
             except Exception:
                 logger.exception('Batch material failed: %s',k); failures.append(label)
