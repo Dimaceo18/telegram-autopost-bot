@@ -10090,7 +10090,7 @@ def _auto_design_publish(job):
                     data = _story_photo(src, title, body, "insta", False).getvalue()
                 else:
                     data = make_card(first, title, template, body_text=body,
-                                     text_position=position).getvalue()
+                                     text_position=TEXT_POSITION_BOTTOM).getvalue()
                 if template == "insta":
                     _auto_design_send_story(target, kind, data)
                 else:
