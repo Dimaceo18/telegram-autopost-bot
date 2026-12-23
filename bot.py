@@ -182,10 +182,66 @@ AUDIO_URLS = {
 }
 
 
+# Hide credentials in handled errors, including request URLs and tracebacks.
+# Telegram's API requires a token in the URL: never expose it in logs or chat.
+from functools import wraps as _security_wraps
+from urllib.parse import quote as _security_quote
+
+def _redact_secrets(value):
+    if not isinstance(value, str):
+        return value
+    secrets_to_hide = (TOKEN, DEEPSEEK_API_KEY, OPENAI_API_KEY,
+                       YANDEX_SPEECHKIT_API_KEY, YANDEX_SPEECHKIT_IAM_TOKEN)
+    for secret in secrets_to_hide:
+        if secret and len(secret) >= 8:
+            value = value.replace(secret, "[SECRET]")
+            value = value.replace(_security_quote(secret, safe=""), "[SECRET]")
+    value = re.sub(r"\b\d{6,}:(?:[A-Za-z0-9_-]{20,})\b", "[BOT_TOKEN]", value)
+    value = re.sub(r"(/convert/)[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])", r"\1[LINK]", value)
+    # Quoted and URL-encoded representations of bot tokens can appear in
+    # network exception messages even when the exact original isn't present.
+    value = re.sub(r"\b\d{6,}%3[aA][A-Za-z0-9_-]{20,}", "[BOT_TOKEN]", value)
+    return value
+
+class _SecretSafeFormatter(logging.Formatter):
+    def __init__(self, original):
+        super().__init__()
+        self.original = original or logging.Formatter()
+    def format(self, record):
+        return _redact_secrets(self.original.format(record))
+
+def _protect_log_handlers():
+    loggers = [logging.getLogger(), logging.getLogger("TeleBot")]
+    loggers.extend(item for item in logging.Logger.manager.loggerDict.values()
+                   if isinstance(item, logging.Logger))
+    for lg in loggers:
+        for handler in lg.handlers:
+            if not isinstance(handler.formatter, _SecretSafeFormatter):
+                handler.setFormatter(_SecretSafeFormatter(handler.formatter))
+
+_protect_log_handlers()
+
 # =========================
 # BOT
 # =========================
 bot = telebot.TeleBot(TOKEN, num_threads=4)
+
+def _protect_bot_text(method, index):
+    @_security_wraps(method)
+    def protected(*args, **kwargs):
+        if "text" in kwargs:
+            kwargs["text"] = _redact_secrets(kwargs["text"])
+        elif len(args) > index:
+            args = list(args)
+            args[index] = _redact_secrets(args[index])
+        return method(*args, **kwargs)
+    return protected
+
+# Error explanations from all modules may contain network exception messages.
+# Keep regular messages unchanged except when they contain known credentials.
+for _method, _index in (("send_message", 1), ("reply_to", 1), ("edit_message_text", 0)):
+    setattr(bot, _method, _protect_bot_text(getattr(bot, _method), _index))
+_protect_log_handlers()
 
 # Track successful getUpdates even when Telegram returns an empty list.
 _poll_health = {"success": 0, "error": None}
@@ -208,40 +264,78 @@ bot.get_updates = _tracked_get_updates
 
 # Fail closed: only explicitly configured Telegram numeric user IDs.
 _ALLOWED_IDS = set()
-for _key in ('ADMIN_ID', 'ADMIN_CHAT_ID', 'ADMIN_IDS', 'ALLOWED_USER_IDS', 'ALLOWED_USERS', 'ADDITIONAL_USER_IDS', 'ADDITIONAL_ADMIN_IDS', 'OWNER_ID'):
+for _key in ('ADMIN_ID', 'ADMIN_USER_ID', 'ADMIN_CHAT_ID', 'ADMIN_IDS', 'ALLOWED_USER_IDS', 'ALLOWED_USERS', 'ADDITIONAL_USER_IDS', 'ADDITIONAL_ADMIN_IDS', 'OWNER_ID'):
     for _part in re.split(r'[,;\s]+', os.getenv(_key, '').strip()):
         if _part.isdecimal() and int(_part) > 0:
             _ALLOWED_IDS.add(int(_part))
 if not _ALLOWED_IDS:
-    logger.warning('No allowed Telegram IDs configured; access is closed')
+    raise RuntimeError('No allowed Telegram IDs configured; set ADMIN_ID or ALLOWED_USER_IDS in Render')
+# Auto-design uses the same environment names as the example bot.
+# Accept only explicit numeric Telegram channel IDs, never arbitrary chats.
+def _auto_channel_id(value):
+    value = str(value or "").strip()
+    if re.fullmatch(r"-100[0-9]+", value):
+        return int(value)
+    return None
+
+_AUTO_TARGET_CHANNEL = _auto_channel_id(os.getenv("TARGET_CHANNEL_ID"))
+_AUTO_SOURCE_CHANNELS = set()
+for _auto_key in ("SOURCE_CHANNEL_ID", "SOURCE_CHANNEL_2_ID", "SOURCE_CHANNEL_IDS"):
+    for _auto_value in re.split(r"[,;\s]+", os.getenv(_auto_key, "").strip()):
+        _auto_id = _auto_channel_id(_auto_value)
+        if _auto_id is not None:
+            _AUTO_SOURCE_CHANNELS.add(_auto_id)
+if _AUTO_TARGET_CHANNEL in _AUTO_SOURCE_CHANNELS:
+    _AUTO_SOURCE_CHANNELS.discard(_AUTO_TARGET_CHANNEL)
+    logger.warning("AUTO DESIGN: target removed from sources to prevent a loop")
+if os.getenv("TARGET_CHANNEL_ID") and _AUTO_TARGET_CHANNEL is None:
+    logger.warning("AUTO DESIGN: invalid TARGET_CHANNEL_ID; use a numeric -100... channel ID")
+if not _AUTO_TARGET_CHANNEL:
+    _AUTO_SOURCE_CHANNELS.clear()
+
 _original_process_updates = bot.process_new_updates
+
+def _allowed_private_actor(actor, chat):
+    return bool(actor and chat and not getattr(actor, "is_bot", False)
+                and getattr(actor, "id", None) in _ALLOWED_IDS
+                and getattr(chat, "type", None) == "private"
+                and getattr(chat, "id", None) == actor.id)
+
 def _restricted_updates(updates):
-    # Acknowledge every received update, including filtered events.
-    # TeleBot otherwise advances its cursor only for accepted updates.
+    # Filter *before* any registered handler or document module.
+    # Advance the offset for rejected updates too, without making Telegram
+    # API calls for strangers (a flood must not block trusted users).
     if updates:
         bot.last_update_id = max(bot.last_update_id, max(u.update_id for u in updates))
     accepted = []
     for update in updates:
-        event = getattr(update, 'message', None) or getattr(update, 'callback_query', None)
-        actor = getattr(event, 'from_user', None)
-        chat = getattr(getattr(event, 'message', event), 'chat', None)
-        if actor and actor.id in _ALLOWED_IDS and chat and chat.type == 'private':
-            accepted.append(update)
-            message = getattr(update, 'message', None)
-            data = getattr(event, 'data', None)
-            sent_at = getattr(message, 'date', None)
-            if isinstance(sent_at, (int, float)):
-                age = max(0.0, time.time() - sent_at)
-                logger.info("INPUT uid=%s update=%s kind=%s delivery_age=%.2fs", actor.id, update.update_id, message.content_type, age)
-            else:
-                logger.info("INPUT uid=%s update=%s kind=%s delivery_age=unknown", actor.id, update.update_id, str(data).split(":", 1)[0] if data else "event")
-        elif getattr(update, 'callback_query', None):
-            try: bot.answer_callback_query(update.callback_query.id, 'Доступ запрещён', show_alert=True)
-            except Exception: pass
-        elif event and chat and chat.type == 'private':
-            try: bot.send_message(chat.id, 'Доступ к боту закрыт.')
-            except Exception: pass
-    return _original_process_updates(accepted)
+        channel_post = getattr(update, "channel_post", None)
+        if channel_post is not None:
+            # Channel updates never enter general-purpose message handlers.
+            # Only the narrowly scoped, explicitly configured auto-publisher sees them.
+            try:
+                _auto_design_ingest(channel_post)
+            except Exception:
+                logger.exception("AUTO DESIGN: could not enqueue channel post")
+            continue
+        event = getattr(update, "message", None) or getattr(update, "callback_query", None)
+        actor = getattr(event, "from_user", None)
+        chat = getattr(getattr(event, "message", event), "chat", None)
+        if not _allowed_private_actor(actor, chat):
+            continue
+        accepted.append(update)
+        message = getattr(update, 'message', None)
+        data = getattr(event, 'data', None)
+        sent_at = getattr(message, 'date', None)
+        if isinstance(sent_at, (int, float)):
+            age = max(0.0, time.time() - sent_at)
+            logger.info("INPUT uid=%s update=%s kind=%s delivery_age=%.2fs", actor.id, update.update_id, message.content_type, age)
+        else:
+            logger.info("INPUT uid=%s update=%s kind=%s delivery_age=unknown", actor.id, update.update_id, str(data).split(":", 1)[0] if data else "event")
+    if accepted:
+        return _original_process_updates(accepted)
+    return None
+
 bot.process_new_updates = _restricted_updates
 
 try:
@@ -291,6 +385,8 @@ def repost_action_kb():
         ("✂️ Обрезать", "crop"),
     ):
         kb.add(InlineKeyboardButton(label, callback_data="repost:" + action))
+        if action == "story" and _AUTO_TARGET_CHANNEL:
+            kb.add(InlineKeyboardButton("📢 Оформить и отправить в канал", callback_data="repost:auto_publish"))
     return kb
 
 def after_ai_kb():
@@ -640,10 +736,10 @@ def tg_file_bytes(file_id: str) -> bytes:
             return response.content
         except requests.exceptions.RequestException as exc:
             last_error = exc
-            logger.warning("Telegram photo download %s/2 failed: %s", attempt + 1, exc)
+            logger.warning("Telegram media download %s/2 failed: %s", attempt + 1, type(exc).__name__)
             if attempt == 0:
                 time.sleep(1)
-    raise RuntimeError(f"Не удалось скачать медиа из Telegram: {last_error}")
+    raise RuntimeError("Не удалось скачать медиа из Telegram. Попробуйте ещё раз.") from None
 
 def get_video_info(file_id: str, video_obj) -> Dict:
     return {
@@ -2978,7 +3074,7 @@ _CONVERTER_MAX = 500_000_000
 
 
 def _converter_offer(message):
-    if message.chat.type != 'private':
+    if not _allowed_private_actor(message.from_user, message.chat):
         return
     base = (os.getenv('RENDER_EXTERNAL_URL') or os.getenv('VIDEO_UPLOAD_URL') or '').rstrip('/')
     if not base.startswith('https://'):
@@ -2996,8 +3092,13 @@ def _converter_offer(message):
     send_message_with_retry(message.chat.id, '🎬 Конвертер видео\nЗагрузите файл до 500 МБ. Ссылка действует 15 минут. Выберите 15, 30 или 45 МБ. Для повторной обработки в боте выбирайте 15 МБ.', reply_markup=kb)
 
 
+_CONVERTER_INPUT = [
+    "-protocol_whitelist", "file,pipe",
+    "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,asf,mxf",
+]
+
 def _converter_encode(src, dst, target):
-    info = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_format','-show_streams','-of','json',src], timeout=30))
+    info = json.loads(subprocess.check_output(['ffprobe','-v','error', *_CONVERTER_INPUT, '-show_format','-show_streams','-of','json',src], timeout=30))
     streams = info.get('streams', [])
     if not any(s.get('codec_type') == 'video' for s in streams):
         raise ValueError('В файле нет видео')
@@ -3012,7 +3113,7 @@ def _converter_encode(src, dst, target):
         raise ValueError('Видео слишком длинное для выбранного размера')
     for attempt in range(3):
         height = 1080 if vb >= 1800000 else 720 if vb >= 650000 else 480 if vb >= 250000 else 360
-        cmd = ['ffmpeg','-nostdin','-v','error','-y','-i',src,'-map','0:v:0','-map','0:a:0?', '-vf',f"scale=w='min(iw,{height*16//9})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",'-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-b:v',str(vb),'-c:a','aac','-b:a',str(ab or 64000),'-movflags','+faststart',dst]
+        cmd = ['ffmpeg','-nostdin','-v','error','-y', *_CONVERTER_INPUT, '-i',src,'-map','0:v:0','-map','0:a:0?', '-vf',f"scale=w='min(iw,{height*16//9})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",'-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-b:v',str(vb),'-c:a','aac','-b:a',str(ab or 64000),'-movflags','+faststart',dst]
         subprocess.run(cmd, check=True, timeout=3600, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         size = os.path.getsize(dst)
         if size <= target:
@@ -3043,27 +3144,40 @@ def _converter_worker(folder, uid, chat, target):
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        # A partial HTTP request must not keep an idle worker forever.
+        self.request.settimeout(15)
+        super().setup()
+
     def _reply(self, status, body, content_type='text/plain; charset=utf-8'):
         data = body.encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control','no-store')
-        self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.close_connection = True
+        self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(data)
 
     def _token(self):
-        path = urlsplit(self.path).path
-        return path.split('/')[-1] if path.startswith('/convert/') else ''
+        match = re.fullmatch(r"/convert/([A-Za-z0-9_-]{43})", urlsplit(self.path).path)
+        return match.group(1) if match else ""
 
     def do_GET(self):
+        path = urlsplit(self.path).path
+        if path in ("/", "/health", "/healthz", "/healthcheck"):
+            return self._reply(200, "Бот запущен! 🤖")
         token = self._token()
         if not token:
-            return self._reply(200, 'Бот запущен! 🤖')
+            return self._reply(404, "Страница не найдена.")
         with _converter_lock:
             entry = _converter_links.get(token)
-        if not entry or entry[2] < time.time():
+        if not entry or entry[2] < time.time() or entry[0] not in _ALLOWED_IDS or entry[0] != entry[1]:
             return self._reply(403, 'Ссылка истекла. Получите новую в боте.')
         return self._reply(200, '''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Конвертер видео</title><style>body{font:17px system-ui;max-width:480px;margin:40px auto;padding:20px}button,select,input{font:inherit;margin:12px 0;max-width:100%}button{padding:12px;width:100%}progress{width:100%}</style><h2>Конвертер видео</h2><p>Загрузите видео до 500 МБ. Результат придёт в Telegram.</p><input id="file" type="file" accept="video/*"><br><select id="size"><option value="15">До 15 МБ (для обработки)</option><option value="30">До 30 МБ</option><option value="45" selected>До 45 МБ</option></select><button id="go">Загрузить и сжать</button><progress id="p" max="100" value="0"></progress><p id="status"></p><script>go.onclick=()=>{const f=document.getElementById('file').files[0];if(!f||f.size>500000000){document.getElementById('status').textContent='Выберите файл до 500 МБ';return;}go.disabled=true;const x=new XMLHttpRequest();x.open('POST',location.pathname+'?size='+size.value);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total*100};x.onload=()=>{document.getElementById('status').textContent=x.responseText;go.disabled=x.status===202};x.onerror=()=>{document.getElementById('status').textContent='Ошибка загрузки. Попробуйте снова.';go.disabled=false};x.send(f)};</script></html>''','text/html; charset=utf-8')
 
@@ -3071,53 +3185,103 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         token = self._token()
         with _converter_lock:
             entry = _converter_links.get(token)
-        if not entry or entry[2] < time.time():
-            return self._reply(403,'Ссылка недействительна.')
-        try:
-            length = int(self.headers.get('Content-Length','0'))
-        except ValueError:
-            length = 0
+        if not entry or entry[2] < time.time() or entry[0] not in _ALLOWED_IDS or entry[0] != entry[1]:
+            return self._reply(403, 'Ссылка недействительна.')
+        lengths = self.headers.get_all('Content-Length') or []
+        if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
+            return self._reply(400, 'Некорректная загрузка.')
+        length = int(lengths[0])
         if not 0 < length <= _CONVERTER_MAX:
-            return self._reply(413,'Допустимый размер до 500 МБ.')
+            return self._reply(413, 'Допустимый размер до 500 МБ.')
+        if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/octet-stream':
+            return self._reply(415, 'Загрузите файл через страницу конвертера.')
+        target = {'size=15': 15_000_000, 'size=30': 30_000_000, 'size=45': 45_000_000}.get(urlsplit(self.path).query)
+        if target is None:
+            return self._reply(400, 'Выберите размер 15, 30 или 45 МБ.')
         if not _converter_slot.acquire(blocking=False):
-            return self._reply(429,'Конвертер занят. Попробуйте позже.')
+            return self._reply(429, 'Конвертер занят. Попробуйте позже.')
         folder = None
         started = False
         try:
-            self.connection.settimeout(90)
+            # Atomically claim and consume the one-time token. Rechecking
+            # after acquiring the slot prevents a concurrent stale replay.
+            with _converter_lock:
+                entry = _converter_links.get(token)
+                valid = bool(entry and entry[2] >= time.time() and entry[0] in _ALLOWED_IDS and entry[0] == entry[1])
+                if valid:
+                    _converter_links.pop(token, None)
+            if not valid:
+                return self._reply(403, 'Ссылка недействительна. Получите новую в боте.')
+            deadline = time.monotonic() + 900
+            self.connection.settimeout(30)
             folder = tempfile.mkdtemp(prefix='video_convert_')
-            with open(os.path.join(folder,'source'),'wb') as f:
+            with open(os.path.join(folder, 'source'), 'wb') as f:
                 remaining = length
                 while remaining:
-                    chunk = self.rfile.read(min(1024*1024,remaining))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Upload deadline expired")
+                    chunk = self.rfile.read1(min(1024 * 1024, remaining))
                     if not chunk:
                         raise IOError('Incomplete upload')
                     f.write(chunk)
                     remaining -= len(chunk)
-            with _converter_lock:
-                _converter_links.pop(token,None)
-            target = {'size=15': 15_000_000, 'size=30': 30_000_000, 'size=45': 45_000_000}.get(urlsplit(self.path).query, 45_000_000)
-            threading.Thread(target=_converter_worker,args=(folder,entry[0],entry[1],target),daemon=True).start()
+            threading.Thread(target=_converter_worker, args=(folder, entry[0], entry[1], target), daemon=True).start()
             started = True
-            self._reply(202,'Видео принято. Результат придёт в Telegram.')
+            self._reply(202, 'Видео принято. Результат придёт в Telegram.')
         except Exception:
             logger.exception('Converter upload failed')
             if not started:
-                self._reply(400,'Загрузка не завершена. Попробуйте снова.')
+                self._reply(400, 'Загрузка не завершена. Получите новую ссылку в боте.')
         finally:
             if not started:
-                if folder: shutil.rmtree(folder,ignore_errors=True)
+                if folder:
+                    shutil.rmtree(folder, ignore_errors=True)
                 _converter_slot.release()
 
     def log_message(self, format, *args):
         return
 
 
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    # Bound simultaneous requests to avoid unlimited thread creation on
+    # the public Render URL. Render's edge still handles network-level abuse.
+    daemon_threads = True
+    request_queue_size = 32
+    def __init__(self, *args, **kwargs):
+        self._http_slots = threading.BoundedSemaphore(16)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._http_slots.acquire(blocking=False):
+            # Reject without blocking the accept loop.
+            try:
+                request.settimeout(0.2)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._http_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._http_slots.release()
+
+    def handle_error(self, request, client_address):
+        logger.warning("HTTP request aborted", exc_info=True)
+
+
 def run_http_server():
     try:
         port = int(os.environ.get('PORT', 10000))
         server_address = ('0.0.0.0', port)
-        httpd = ThreadingHTTPServer(server_address, HealthCheckHandler)
+        httpd = _BoundedHTTPServer(server_address, HealthCheckHandler)
         logger.info(f"🌐 Health check server started on port {port}")
         httpd.serve_forever()
     except Exception as e:
@@ -3657,7 +3821,7 @@ def create_video_from_album(uid, chat_id, only_first_seconds=0):
         
     except Exception as e:
         logger.error(f"Error creating video from album: {e}")
-        traceback.print_exc()
+        logger.error("Video creation traceback: %s", traceback.format_exc())
         bot.edit_message_text(f"❌ Ошибка: {e}", chat_id, status_msg.message_id)
 
 
@@ -5211,6 +5375,11 @@ def on_repost_action(c):
         _story_open(uid, c.message.chat.id, st)
         return
 
+    if action == "auto_publish":
+        safe_answer_callback_query(c.id)
+        _auto_design_manual_open(c, st)
+        return
+
     if action == "short_news":
         original_text = (st.get("original_text") or "").strip()
         if not original_text:
@@ -6416,7 +6585,7 @@ def on_publish_to_channel(c):
 def has_design_video(st):
     return bool(st.get("video_file_id") or (st.get("video_info") or {}).get("file_id")) and not st.get("photo_bytes")
 
-def _fast_news_video(st):
+def _fast_news_video(st, source_path=None):
     from PIL import ImageChops
     tpl = st.get("template", "MN")
     w, h = TARGET_W, TARGET_H
@@ -6439,11 +6608,14 @@ def _fast_news_video(st):
     layer = Image.alpha_composite(layer, white)
     with tempfile.TemporaryDirectory(prefix="fast_news_") as tmp:
         src, png, dst = [os.path.join(tmp,n) for n in ("source.mp4","overlay.png","result.mp4")]
-        logger.info("FAST VIDEO: downloading %s", tpl)
-        with open(src,"wb") as f: f.write(tg_file_bytes(st.get("video_file_id") or st["video_info"]["file_id"]))
+        if source_path is None:
+            logger.info("FAST VIDEO: downloading %s", tpl)
+            with open(src,"wb") as f: f.write(tg_file_bytes(st.get("video_file_id") or st["video_info"]["file_id"]))
+        else:
+            src = source_path
         layer.save(png)
         logger.info("FAST VIDEO: encoding %s", tpl)
-        subprocess.run(["ffmpeg","-y","-nostdin","-loglevel","error","-filter_complex_threads","1","-i",src,"-i",png,
+        subprocess.run(["ffmpeg","-y","-nostdin","-loglevel", "error","-filter_complex_threads","1", *(_CONVERTER_INPUT if source_path is not None else []), "-i",src,"-i",png,
             "-filter_complex",f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps=25[v];[v][1:v]overlay=0:0:format=auto,format=yuv420p[out]",
             "-map","[out]","-map","0:a?","-t","60","-c:v","libx264","-preset","ultrafast","-crf","23","-maxrate","4M","-bufsize","8M","-threads","2","-c:a","aac","-b:a","128k","-movflags","+faststart",dst],check=True,timeout=180,capture_output=True)
         logger.info("FAST VIDEO: finished %s", tpl)
@@ -9296,7 +9468,7 @@ def _story_photo(src, title, body, style, reserve):
     out.seek(0)
     return out
 
-def _story_video(src, dest, title, body, style, reserve, workdir):
+def _story_video(src, dest, title, body, style, reserve, workdir, restrict_input=False):
     """15 fps, original audio, maximum 60 seconds like the source bot."""
     if style == "insta":
         placeholder = os.path.join(workdir, "story_placeholder.png")
@@ -9318,7 +9490,7 @@ def _story_video(src, dest, title, body, style, reserve, workdir):
     try:
         import json
         probe = json.loads(subprocess.check_output(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+            ["ffprobe", "-v", "error", *(_CONVERTER_INPUT if restrict_input else []), "-select_streams", "v:0",
              "-show_entries", "stream=duration:format=duration", "-of", "json", src],
             timeout=10))
         for value in (probe.get("streams", [{}])[0].get("duration"),
@@ -9341,7 +9513,7 @@ def _story_video(src, dest, title, body, style, reserve, workdir):
         f"[clip][footer]vstack=inputs=2:shortest=1[outv]"
     )
     cmd = [ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-           "-filter_complex_threads", "1", "-threads", "1", "-i", src,
+           "-filter_complex_threads", "1", "-threads", "1", *(_CONVERTER_INPUT if restrict_input else []), "-i", src,
            "-loop", "1", "-framerate", "15", "-i", footer,
            "-filter_complex", filters, "-map", "[outv]", "-map", "0:a?",
            "-t", str(limit)] + ([] if known_duration else ["-shortest", "-af", "apad"]) + [
@@ -9604,6 +9776,377 @@ def on_all_job(c):
         except Exception: logger.exception('Batch menu edit failed')
 
 
+# =========================
+# АВТОПУБЛИКАЦИЯ: МН / ЧП ВМ / белая Инста-сторис
+# =========================
+import queue as _auto_queue_module
+from collections import OrderedDict as _AutoOrderedDict
+
+_AUTO_VARIANTS = (("MN", "МН", "top"), ("CHP", "ЧП ВМ", "bottom"),
+                  ("insta", "Сторис Инста", None))
+_AUTO_QUEUE = _auto_queue_module.Queue(maxsize=32)
+_AUTO_LOCK = threading.RLock()
+_AUTO_SEEN = _AutoOrderedDict()
+_AUTO_ALBUMS = {}
+_AUTO_CONFIRM = {}
+_AUTO_ALBUM_QUIET = 5.0
+_AUTO_MAX_AGE = 600
+_AUTO_WORKER_THREAD = None
+
+def _auto_design_seen(key):
+    """Call only with _AUTO_LOCK held; bound memory and deduplicate re-delivery."""
+    now = time.monotonic()
+    while _AUTO_SEEN:
+        first = next(iter(_AUTO_SEEN))
+        if len(_AUTO_SEEN) < 5000 and now - _AUTO_SEEN[first] < 24 * 3600:
+            break
+        _AUTO_SEEN.popitem(last=False)
+    if key in _AUTO_SEEN:
+        return True
+    _AUTO_SEEN[key] = now
+    return False
+
+def _auto_design_source_allowed(chat):
+    return bool(_AUTO_TARGET_CHANNEL and chat and getattr(chat, "type", None) == "channel"
+                and getattr(chat, "id", None) in _AUTO_SOURCE_CHANNELS
+                and chat.id != _AUTO_TARGET_CHANNEL)
+
+def _auto_design_media(message):
+    photos = getattr(message, "photo", None)
+    if photos:
+        return "photo", photos[-1].file_id
+    video = getattr(message, "video", None)
+    if video:
+        return "video", video.file_id
+    document = getattr(message, "document", None)
+    mime = (getattr(document, "mime_type", None) or "").lower()
+    if document and mime.startswith("video/"):
+        return "video", {"file_id": document.file_id}
+    # Channel document images cannot be reused as InputMediaPhoto by file_id;
+    # normalize them into an uploaded photo when they are rendered.
+    if document and mime in ("image/jpeg", "image/png", "image/webp"):
+        return "photo", {"file_id": document.file_id}
+    return None
+
+def _auto_design_enqueue(job):
+    try:
+        _AUTO_QUEUE.put_nowait(job)
+        logger.info("AUTO DESIGN: queued source=%s depth=%s", job.get("source"), _AUTO_QUEUE.qsize())
+        return True
+    except _auto_queue_module.Full:
+        logger.warning("AUTO DESIGN: queue full, skipped source=%s", job.get("source"))
+        return False
+
+def _auto_design_flush_album(key, generation):
+    with _AUTO_LOCK:
+        entry = _AUTO_ALBUMS.get(key)
+        if not entry or entry["generation"] != generation:
+            return
+        _AUTO_ALBUMS.pop(key, None)
+        if _auto_design_seen(("album", *key)):
+            return
+        items = [entry["items"][n] for n in sorted(entry["items"])]
+    text = next((caption for _, caption in items if caption.strip()), "")
+    media = [medium for medium, _ in items if medium]
+    if media and text.strip():
+        _auto_design_enqueue(dict(source=key, text=text, media=media, notify=None))
+    else:
+        logger.info("AUTO DESIGN: skipped album without caption/media source=%s", key)
+
+def _auto_design_ingest(message):
+    """Cheap polling-thread path: no downloads, rendering or network calls."""
+    if not _auto_design_source_allowed(getattr(message, "chat", None)):
+        return
+    date = getattr(message, "date", None)
+    if isinstance(date, (int, float)) and time.time() - date > _AUTO_MAX_AGE:
+        logger.info("AUTO DESIGN: skipped old channel post %s/%s", message.chat.id, message.message_id)
+        return
+    media = _auto_design_media(message)
+    text = (getattr(message, "caption", None) or getattr(message, "text", None) or "").strip()
+    mid = message.message_id
+    cid = message.chat.id
+    group = getattr(message, "media_group_id", None)
+    with _AUTO_LOCK:
+        if _auto_design_seen(("msg", cid, mid)):
+            return
+        if group:
+            key = (cid, str(group))
+            if ("album", *key) in _AUTO_SEEN:
+                return
+            entry = _AUTO_ALBUMS.get(key)
+            if entry is None:
+                if len(_AUTO_ALBUMS) >= 32:
+                    logger.warning("AUTO DESIGN: too many pending albums")
+                    return
+                entry = {"items": {}, "timer": None, "generation": 0}
+                _AUTO_ALBUMS[key] = entry
+            if len(entry["items"]) >= 10:
+                return
+            entry["items"][mid] = (media, text)
+            if entry["timer"] is not None:
+                entry["timer"].cancel()
+            entry["generation"] += 1
+            timer = threading.Timer(_AUTO_ALBUM_QUIET, _auto_design_flush_album,
+                                    args=(key, entry["generation"]))
+            timer.daemon = True
+            entry["timer"] = timer
+            timer.start()
+            return
+    if media and text:
+        _auto_design_enqueue(dict(source=(cid, mid), text=text, media=[media], notify=None))
+    else:
+        logger.info("AUTO DESIGN: skipped post without caption/media %s/%s", cid, mid)
+
+def _auto_design_manual_open(c, st):
+    """Manual repost action requires an explicit confirmation; freeze its input."""
+    user = c.from_user
+    chat = c.message.chat
+    if not _allowed_private_actor(user, chat):
+        return
+    if not _AUTO_TARGET_CHANNEL:
+        send_message_with_retry(chat.id, "Сначала укажите TARGET_CHANNEL_ID в Render.")
+        return
+    raw = (st.get("original_text") or "\n\n".join(
+        x for x in (st.get("title"), st.get("body_raw")) if x)).strip()
+    media = [(kind, value) for kind, value in _short_news_media(st)
+             if kind in ("photo", "video") and value][:10]
+    title, _ = split_title_and_body(raw)
+    if not title or not media:
+        send_message_with_retry(chat.id, "Перешлите пост с фото или видео и текстом.")
+        return
+    token = _all_uuid.uuid4().hex[:16]
+    now = time.monotonic()
+    with _AUTO_LOCK:
+        for key, old in list(_AUTO_CONFIRM.items()):
+            if old["uid"] == user.id or old["expires"] < now:
+                _AUTO_CONFIRM.pop(key, None)
+        if len(_AUTO_CONFIRM) >= 12:
+            _AUTO_CONFIRM.pop(next(iter(_AUTO_CONFIRM)))
+        _AUTO_CONFIRM[token] = dict(uid=user.id, expires=now + 600,
+                                    job=dict(source=("manual", user.id), text=raw,
+                                             media=media, notify=chat.id))
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("✅ Опубликовать МН, ЧП ВМ и Инста", callback_data=f"autodesign:{token}:yes"))
+    kb.add(InlineKeyboardButton("Отмена", callback_data=f"autodesign:{token}:no"))
+    send_message_with_retry(chat.id, "Отправить в заданный канал три оформления?\n\n" + title[:250],
+                            reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith("autodesign:"))
+def on_auto_design_confirm(c):
+    if not _allowed_private_actor(c.from_user, c.message.chat):
+        return
+    parts = c.data.split(":")
+    if len(parts) != 3 or parts[-1] not in ("yes", "no"):
+        safe_answer_callback_query(c.id)
+        return
+    _, token, action = parts
+    chat = c.message.chat.id
+    with _AUTO_LOCK:
+        entry = _AUTO_CONFIRM.get(token)
+        if not entry or entry["uid"] != c.from_user.id or entry["expires"] < time.monotonic():
+            entry = None
+        elif action == "no" or _AUTO_TARGET_CHANNEL:
+            _AUTO_CONFIRM.pop(token, None)
+        else:
+            entry = None
+    if entry is None:
+        safe_answer_callback_query(c.id, "Меню устарело.")
+        return
+    if action == "no":
+        safe_answer_callback_query(c.id, "Отменено.")
+    elif _auto_design_enqueue(entry["job"]):
+        safe_answer_callback_query(c.id, "Добавлено в очередь.")
+        send_message_with_retry(chat, "⏳ Оформляю и отправляю МН, ЧП ВМ и сторис Инста.")
+    else:
+        safe_answer_callback_query(c.id, "Очередь занята. Попробуйте позже.")
+        send_message_with_retry(chat, "Очередь переполнена. Повторно выберите публикацию.")
+        return
+    try:
+        bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+    except Exception:
+        pass
+
+def _auto_design_bytes(value):
+    if isinstance(value, dict):
+        value = value["file_id"]
+    raw = tg_file_bytes(value) if isinstance(value, str) else value
+    if hasattr(raw, "getvalue"):
+        raw = raw.getvalue()
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        raise ValueError("Пустой медиафайл")
+    return bytes(raw)
+
+def _auto_design_caption(text):
+    """Plain caption, preserving original text and emoji without HTML parsing."""
+    text = _redact_secrets(text)
+    count = 0
+    for i, char in enumerate(text):
+        count += 2 if ord(char) > 0xFFFF else 1
+        if count > 1024:
+            cut = text.rfind(" ", 0, i)
+            if cut < max(0, i - 80):
+                cut = i
+            return text[:cut].rstrip(), text[cut:].lstrip()
+    return text, ""
+
+def _auto_design_payload(data, kind):
+    buffer = BytesIO(data)
+    buffer.name = "post.mp4" if kind == "video" else "post.jpg"
+    return buffer
+
+def _auto_design_original(kind, value):
+    # Telegram file IDs are reused for album tails (the example also designs
+    # only the first item). Documents must be normalized or uploaded as media.
+    if isinstance(value, str):
+        return value
+    raw = _auto_design_bytes(value)
+    if kind == "photo":
+        with Image.open(BytesIO(raw)) as im:
+            buffer = BytesIO()
+            im.convert("RGB").save(buffer, "JPEG", quality=95)
+            raw = buffer.getvalue()
+    return _auto_design_payload(raw, kind)
+
+def _auto_design_send_post(target, kind, data, tails, text):
+    caption, rest = _auto_design_caption(text)
+    head = _auto_design_payload(data, kind)
+    # One API request per publication; don't blindly retry an ambiguous upload
+    # (the server may already have published it).
+    if tails:
+        cls = InputMediaVideo if kind == "video" else InputMediaPhoto
+        group = [cls(head, caption=caption, parse_mode=None)]
+        for tkind, value in tails:
+            cls = InputMediaVideo if tkind == "video" else InputMediaPhoto
+            group.append(cls(_auto_design_original(tkind, value)))
+        result = bot.send_media_group(target, group, timeout=120)
+    elif kind == "video":
+        result = bot.send_video(target, head, caption=caption, parse_mode=None,
+                                width=TARGET_W, height=TARGET_H, supports_streaming=True, timeout=120)
+    else:
+        result = bot.send_photo(target, head, caption=caption, parse_mode=None, timeout=120)
+    if not result:
+        raise RuntimeError("Telegram did not confirm publication")
+    while rest:
+        # Keep the entire caption for unusually long manual texts.
+        part = rest[:1900]
+        bot.send_message(target, part, parse_mode=None)
+        rest = rest[len(part):]
+
+def _auto_design_send_story(target, kind, data):
+    media = _auto_design_payload(data, kind)
+    if kind == "video":
+        result = bot.send_video(target, media, width=STORY_W, height=STORY_H,
+                                supports_streaming=True, timeout=120)
+    else:
+        result = bot.send_photo(target, media, timeout=120)
+    if not result:
+        raise RuntimeError("Telegram did not confirm story publication")
+
+def _auto_design_publish(job):
+    target = _AUTO_TARGET_CHANNEL
+    if not target:
+        return []
+    # Recheck source identity and permissions after waiting in the work queue.
+    source = job["source"]
+    if source[0] == "manual":
+        if source[1] not in _ALLOWED_IDS or job.get("notify") != source[1]:
+            return []
+    elif source[0] not in _AUTO_SOURCE_CHANNELS or source[0] == target:
+        return []
+    raw_text = _redact_secrets(job["text"])
+    title, body = split_title_and_body(raw_text)
+    title, body = _story_clean_text(title), _story_clean_text(body)
+    if not title or not job["media"]:
+        return []
+    kind, value = job["media"][0]
+    tails = job["media"][1:10]
+    finished = []
+    with tempfile.TemporaryDirectory(prefix="auto_design_") as folder:
+        src = os.path.join(folder, "input.mp4" if kind == "video" else "input.jpg")
+        first = _auto_design_bytes(value)
+        with open(src, "wb") as stream:
+            stream.write(first)
+        if kind == "photo":
+            # Never render an invalid image as a placeholder.
+            with Image.open(src) as check:
+                check.verify()
+        else:
+            del first
+        for template, label, position in _AUTO_VARIANTS:
+            if _shutdown_requested.is_set():
+                break
+            try:
+                if kind == "video":
+                    if template == "insta":
+                        dest = os.path.join(folder, "story.mp4")
+                        _story_video(src, dest, title, body, "insta", False, folder, restrict_input=True)
+                        with open(dest, "rb") as stream:
+                            data = stream.read()
+                        os.remove(dest)
+                    else:
+                        data = _fast_news_video(dict(template=template, title=title, text_position=position),
+                                                source_path=src)
+                elif template == "insta":
+                    data = _story_photo(src, title, body, "insta", False).getvalue()
+                else:
+                    data = make_card(first, title, template, body_text=body,
+                                     text_position=position).getvalue()
+                if template == "insta":
+                    _auto_design_send_story(target, kind, data)
+                else:
+                    _auto_design_send_post(target, kind, data, tails, raw_text)
+                finished.append(label)
+                logger.info("AUTO DESIGN: published %s source=%s target=%s", label, source, target)
+            except Exception:
+                logger.exception("AUTO DESIGN: %s failed source=%s", label, source)
+    return finished
+
+def _auto_design_worker():
+    while not _shutdown_requested.is_set():
+        try:
+            job = _AUTO_QUEUE.get(timeout=0.5)
+        except _auto_queue_module.Empty:
+            continue
+        acquired = False
+        done = []
+        try:
+            # Share the heavy-render lock with story and batch jobs, not
+            # Telegram polling or individual text commands.
+            while not _shutdown_requested.is_set():
+                if _all_slot.acquire(timeout=0.5):
+                    acquired = True
+                    break
+            if acquired:
+                done = _auto_design_publish(job)
+        except Exception:
+            logger.exception("AUTO DESIGN: publication failed source=%s", job.get("source"))
+        finally:
+            if acquired:
+                _all_slot.release()
+            _AUTO_QUEUE.task_done()
+        notify = job.get("notify")
+        if notify in _ALLOWED_IDS and not _shutdown_requested.is_set():
+            try:
+                if len(done) == 3:
+                    message = "✅ Опубликованы МН, ЧП ВМ и сторис Инста."
+                elif done:
+                    message = "⚠️ Опубликовано: " + ", ".join(done) + ". Остальные варианты не отправлены; проверьте логи."
+                else:
+                    message = "❌ Не удалось опубликовать. Проверьте права бота в канале и размер исходного файла."
+                send_message_with_retry(notify, message)
+            except Exception:
+                logger.exception("AUTO DESIGN: notification failed")
+
+def _auto_design_start():
+    global _AUTO_WORKER_THREAD
+    if not _AUTO_TARGET_CHANNEL or _AUTO_WORKER_THREAD is not None:
+        return
+    _AUTO_WORKER_THREAD = threading.Thread(target=_auto_design_worker, daemon=True, name="auto-design")
+    _AUTO_WORKER_THREAD.start()
+    logger.info("AUTO DESIGN: target=%s sources=%s",
+                _AUTO_TARGET_CHANNEL, sorted(_AUTO_SOURCE_CHANNELS))
+
+
 # Timing diagnostics for media operations (including retries).
 import functools as _timing_functools
 def _timed_operation(fn):
@@ -9619,7 +10162,7 @@ for _timed_name in ("tg_file_bytes", "make_card", "render_template_video", "send
     globals()[_timed_name] = _timed_operation(globals()[_timed_name])
 
 if __name__ == "__main__":
-    logger.info("Starting bot... BUILD update-offset-fix-20261217")
+    logger.info("Starting bot... BUILD auto-design-20261223")
     try:
         download_fonts()
         ensure_fonts()
@@ -9638,6 +10181,7 @@ if __name__ == "__main__":
             http_thread = threading.Thread(target=run_http_server, daemon=True)
             http_thread.start()
             logger.info("Health check server started")
+            _auto_design_start()
 
         # polling() returns control to this loop on errors, unlike infinity_polling()
         # which retries internally and can repeatedly conflict during a deployment.
@@ -9648,7 +10192,8 @@ if __name__ == "__main__":
             failure = None
             try:
                 logger.info("Starting Telegram polling")
-                bot.polling(non_stop=False, timeout=20, long_polling_timeout=10, interval=0.1)
+                bot.polling(non_stop=False, timeout=20, long_polling_timeout=10, interval=0.1,
+                            allowed_updates=["message", "callback_query", "channel_post"] if _AUTO_SOURCE_CHANNELS else ["message", "callback_query"])
             except Exception as exc:
                 failure = exc
             if _shutdown_requested.is_set():
