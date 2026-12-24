@@ -273,25 +273,33 @@ if not _ALLOWED_IDS:
 # Auto-design uses the same environment names as the example bot.
 # Accept only explicit numeric Telegram channel IDs, never arbitrary chats.
 def _auto_channel_id(value):
-    value = str(value or "").strip()
+    value = str(value or "").strip().strip("\"'").strip()
     if re.fullmatch(r"-100[0-9]+", value):
         return int(value)
     return None
 
 _AUTO_TARGET_CHANNEL = _auto_channel_id(os.getenv("TARGET_CHANNEL_ID"))
 _AUTO_SOURCE_CHANNELS = set()
+_AUTO_CONFIG_ERRORS = []
 for _auto_key in ("SOURCE_CHANNEL_ID", "SOURCE_CHANNEL_2_ID", "SOURCE_CHANNEL_IDS"):
     for _auto_value in re.split(r"[,;\s]+", os.getenv(_auto_key, "").strip()):
+        if not _auto_value:
+            continue
         _auto_id = _auto_channel_id(_auto_value)
         if _auto_id is not None:
             _AUTO_SOURCE_CHANNELS.add(_auto_id)
+        else:
+            _AUTO_CONFIG_ERRORS.append(f"{_auto_key}: нужен числовой ID -100…")
 if _AUTO_TARGET_CHANNEL in _AUTO_SOURCE_CHANNELS:
     _AUTO_SOURCE_CHANNELS.discard(_AUTO_TARGET_CHANNEL)
-    logger.warning("AUTO DESIGN: target removed from sources to prevent a loop")
-if os.getenv("TARGET_CHANNEL_ID") and _AUTO_TARGET_CHANNEL is None:
-    logger.warning("AUTO DESIGN: invalid TARGET_CHANNEL_ID; use a numeric -100... channel ID")
+    _AUTO_CONFIG_ERRORS.append("Канал назначения совпадает с одним из источников (исключён во избежание цикла).")
 if not _AUTO_TARGET_CHANNEL:
-    _AUTO_SOURCE_CHANNELS.clear()
+    _AUTO_CONFIG_ERRORS.append("TARGET_CHANNEL_ID: отсутствует или неверный ID (нужен -100…).")
+if not _AUTO_SOURCE_CHANNELS:
+    _AUTO_CONFIG_ERRORS.append("Не задан ни один корректный SOURCE_CHANNEL_ID / SOURCE_CHANNEL_IDS.")
+for _auto_error in _AUTO_CONFIG_ERRORS:
+    logger.warning("AUTO DESIGN: %s", _auto_error)
+_AUTO_STATUS = {"received": 0, "accepted": 0, "queued": 0, "completed": 0, "failed": 0, "last": "Нет новых постов после запуска."}
 
 _original_process_updates = bot.process_new_updates
 
@@ -323,8 +331,11 @@ def _restricted_updates(updates):
         chat = getattr(getattr(event, "message", event), "chat", None)
         if not _allowed_private_actor(actor, chat):
             continue
-        accepted.append(update)
         message = getattr(update, 'message', None)
+        if message and (getattr(message, "text", "") or "").strip().lower() == "/autopublish":
+            _auto_design_request_check(actor.id)
+            continue
+        accepted.append(update)
         data = getattr(event, 'data', None)
         sent_at = getattr(message, 'date', None)
         if isinstance(sent_at, (int, float)):
@@ -9833,9 +9844,15 @@ def _auto_design_media(message):
 def _auto_design_enqueue(job):
     try:
         _AUTO_QUEUE.put_nowait(job)
+        with _AUTO_LOCK:
+            _AUTO_STATUS["queued"] += 1
+            _AUTO_STATUS["last"] = f"В очереди: {job.get('source')}"
         logger.info("AUTO DESIGN: queued source=%s depth=%s", job.get("source"), _AUTO_QUEUE.qsize())
         return True
     except _auto_queue_module.Full:
+        with _AUTO_LOCK:
+            _AUTO_STATUS["failed"] += 1
+            _AUTO_STATUS["last"] = "Очередь автопубликации переполнена."
         logger.warning("AUTO DESIGN: queue full, skipped source=%s", job.get("source"))
         return False
 
@@ -9853,14 +9870,31 @@ def _auto_design_flush_album(key, generation):
     if media and text.strip():
         _auto_design_enqueue(dict(source=key, text=text, media=media, notify=None))
     else:
+        with _AUTO_LOCK:
+            _AUTO_STATUS["last"] = f"Пропущен альбом {key}: нет текста или медиа."
         logger.info("AUTO DESIGN: skipped album without caption/media source=%s", key)
 
 def _auto_design_ingest(message):
     """Cheap polling-thread path: no downloads, rendering or network calls."""
-    if not _auto_design_source_allowed(getattr(message, "chat", None)):
+    chat = getattr(message, "chat", None)
+    cid = getattr(chat, "id", None)
+    mid = getattr(message, "message_id", None)
+    if cid == _AUTO_TARGET_CHANNEL:
+        return  # Do not regard our own destination publications as new input.
+    allowed = _auto_design_source_allowed(chat)
+    with _AUTO_LOCK:
+        _AUTO_STATUS["received"] += 1
+        if allowed:
+            _AUTO_STATUS["accepted"] += 1
+        _AUTO_STATUS["last"] = f"Получен {cid}/{mid}" if allowed else f"Пропущен {cid}/{mid}: не настроен источник или назначение."
+    logger.info("AUTO DESIGN: CHANNEL_POST source=%s message=%s allowed=%s kind=%s",
+                cid, mid, allowed, getattr(message, "content_type", None))
+    if not allowed:
         return
     date = getattr(message, "date", None)
     if isinstance(date, (int, float)) and time.time() - date > _AUTO_MAX_AGE:
+        with _AUTO_LOCK:
+            _AUTO_STATUS["last"] = f"Пропущен {cid}/{mid}: старый пост (более 10 минут)."
         logger.info("AUTO DESIGN: skipped old channel post %s/%s", message.chat.id, message.message_id)
         return
     media = _auto_design_media(message)
@@ -9897,6 +9931,8 @@ def _auto_design_ingest(message):
     if media and text:
         _auto_design_enqueue(dict(source=(cid, mid), text=text, media=[media], notify=None))
     else:
+        with _AUTO_LOCK:
+            _AUTO_STATUS["last"] = f"Пропущен {cid}/{mid}: нужно фото/видео с текстом."
         logger.info("AUTO DESIGN: skipped post without caption/media %s/%s", cid, mid)
 
 def _auto_design_manual_open(c, st):
@@ -10126,6 +10162,13 @@ def _auto_design_worker():
             if acquired:
                 _all_slot.release()
             _AUTO_QUEUE.task_done()
+        with _AUTO_LOCK:
+            if len(done) == 3:
+                _AUTO_STATUS["completed"] += 1
+            else:
+                _AUTO_STATUS["failed"] += 1
+            _AUTO_STATUS["last"] = f"Источник {job.get('source')}: опубликовано {len(done)}/3 ({', '.join(done) or 'нет'})."
+        logger.info("AUTO DESIGN: finished source=%s published=%s/3", job.get("source"), len(done))
         notify = job.get("notify")
         if notify in _ALLOWED_IDS and not _shutdown_requested.is_set():
             try:
@@ -10139,14 +10182,78 @@ def _auto_design_worker():
             except Exception:
                 logger.exception("AUTO DESIGN: notification failed")
 
+_AUTO_CHECK_LOCK = threading.Lock()
+
+def _auto_design_check_report():
+    """Read-only check of routing and rights; never posts a test message."""
+    lines = ["Автопубликация МН / ЧП ВМ / Инста"]
+    lines.extend("⚠️ " + item for item in _AUTO_CONFIG_ERRORS)
+    lines.append("Назначение: " + str(_AUTO_TARGET_CHANNEL or "не задано"))
+    lines.append("Источники: " + (", ".join(map(str, sorted(_AUTO_SOURCE_CHANNELS))) or "не заданы"))
+    worker_alive = bool(_AUTO_WORKER_THREAD and _AUTO_WORKER_THREAD.is_alive())
+    lines.append("Обработчик: " + ("работает" if worker_alive else "не запущен"))
+    with _AUTO_LOCK:
+        status = dict(_AUTO_STATUS)
+    lines.append(f"Получено channel_post: {status['received']}; из источников: {status['accepted']}; в очередь: {status['queued']}.")
+    lines.append(f"Комплектов отправлено полностью: {status['completed']}; с ошибками: {status['failed']}.")
+    lines.append("Последнее событие: " + status["last"])
+    try:
+        me = bot.get_me()
+    except Exception as exc:
+        lines.append("❌ Не удалось проверить Telegram: " + _redact_secrets(str(exc))[:180])
+        return "\n".join(lines)
+    channels = [("Источник", cid) for cid in sorted(_AUTO_SOURCE_CHANNELS)]
+    if _AUTO_TARGET_CHANNEL:
+        channels.append(("Назначение", _AUTO_TARGET_CHANNEL))
+    for role, cid in channels:
+        try:
+            chat = bot.get_chat(cid)
+            member = bot.get_chat_member(cid, me.id)
+            state = getattr(member, "status", "")
+            title = _redact_secrets(str(getattr(chat, "title", "") or ""))[:100]
+            if getattr(chat, "type", None) != "channel":
+                result = "❌ ID не является каналом"
+            elif role == "Назначение":
+                ok = state == "creator" or (state == "administrator" and bool(getattr(member, "can_post_messages", False)))
+                result = "✅ может публиковать" if ok else "❌ нужны права администратора на публикацию"
+            else:
+                ok = state in ("creator", "administrator", "member")
+                result = "✅ бот состоит в канале" if ok else "❌ добавьте бота в источник"
+            lines.append(f"{role} {cid} {title}: {result}")
+        except Exception as exc:
+            lines.append(f"{role} {cid}: ❌ {_redact_secrets(str(exc))[:180]}")
+    return "\n".join(lines)
+
+def _auto_design_run_check(notify=None):
+    if not _AUTO_CHECK_LOCK.acquire(False):
+        if notify in _ALLOWED_IDS:
+            send_message_with_retry(notify, "Проверка уже запущена. Повтори /autopublish через несколько секунд.")
+        return
+    try:
+        report = _auto_design_check_report()
+        logger.info("AUTO DESIGN CHECK: %s", report.replace("\n", " | "))
+        if notify in _ALLOWED_IDS:
+            for start in range(0, len(report), 1800):
+                send_message_with_retry(notify, report[start:start+1800])
+    except Exception:
+        logger.exception("AUTO DESIGN: check failed")
+    finally:
+        _AUTO_CHECK_LOCK.release()
+
+def _auto_design_request_check(uid):
+    if uid not in _ALLOWED_IDS:
+        return
+    threading.Thread(target=_auto_design_run_check, args=(uid,), daemon=True, name="auto-design-check").start()
+
 def _auto_design_start():
     global _AUTO_WORKER_THREAD
-    if not _AUTO_TARGET_CHANNEL or _AUTO_WORKER_THREAD is not None:
-        return
-    _AUTO_WORKER_THREAD = threading.Thread(target=_auto_design_worker, daemon=True, name="auto-design")
-    _AUTO_WORKER_THREAD.start()
-    logger.info("AUTO DESIGN: target=%s sources=%s",
+    logger.info("AUTO DESIGN: target=%s sources=%s polling channel_post=enabled",
                 _AUTO_TARGET_CHANNEL, sorted(_AUTO_SOURCE_CHANNELS))
+    if _AUTO_TARGET_CHANNEL and _AUTO_WORKER_THREAD is None:
+        _AUTO_WORKER_THREAD = threading.Thread(target=_auto_design_worker, daemon=True, name="auto-design")
+        _AUTO_WORKER_THREAD.start()
+    # Do not delay polling/ordinary functions while the API checks access.
+    threading.Thread(target=_auto_design_run_check, daemon=True, name="auto-design-start-check").start()
 
 
 # Timing diagnostics for media operations (including retries).
@@ -10164,7 +10271,7 @@ for _timed_name in ("tg_file_bytes", "make_card", "render_template_video", "send
     globals()[_timed_name] = _timed_operation(globals()[_timed_name])
 
 if __name__ == "__main__":
-    logger.info("Starting bot... BUILD auto-design-20261223")
+    logger.info("Starting bot... BUILD auto-design-check-20261224")
     try:
         download_fonts()
         ensure_fonts()
@@ -10195,7 +10302,7 @@ if __name__ == "__main__":
             try:
                 logger.info("Starting Telegram polling")
                 bot.polling(non_stop=False, timeout=20, long_polling_timeout=10, interval=0.1,
-                            allowed_updates=["message", "callback_query", "channel_post"] if _AUTO_SOURCE_CHANNELS else ["message", "callback_query"])
+                            allowed_updates=["message", "callback_query", "channel_post"])
             except Exception as exc:
                 failure = exc
             if _shutdown_requested.is_set():
