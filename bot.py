@@ -785,16 +785,46 @@ def download_fonts():
         "Inter-ExtraBold.ttf": "https://github.com/rsms/inter/raw/master/docs/fonts/Inter-ExtraBold.otf",
         "Inter-Regular.ttf": "https://github.com/rsms/inter/raw/master/docs/fonts/Inter-Regular.otf",
     }
+    story_variables = {"Inter-Variable.ttf": "inter", "Montserrat-Variable.ttf": "montserrat"}
     for font_name, url in fonts_urls.items():
-        if not os.path.exists(font_name):
+        family = story_variables.get(font_name)
+        exists = os.path.isfile(font_name)
+        if family and exists:
             try:
-                logger.info(f"Downloading {font_name}...")
-                response = requests.get(url, timeout=30)
-                with open(font_name, "wb") as f:
-                    f.write(response.content)
-                logger.info(f"Downloaded {font_name}")
-            except Exception as e:
-                logger.error(f"Failed to download {font_name}: {e}")
+                # A downloaded HTML error page or a Regular-only font must
+                # not count as a usable variable font.
+                for weight in (400, 700, 900):
+                    _story_open_font(font_name, family, weight, 24, require_variable=True)
+            except Exception:
+                exists = False
+                logger.warning("Invalid cached story font: %s; refreshing", font_name)
+        if exists:
+            continue
+        tmp_name = None
+        try:
+            logger.info(f"Downloading {font_name}...")
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            content = response.content
+            if family:
+                if not content or len(content) > 10_000_000:
+                    raise ValueError("Invalid story font download size")
+                for weight in (400, 700, 900):
+                    _story_open_font(BytesIO(content), family, weight, 24, require_variable=True)
+            else:
+                ImageFont.truetype(BytesIO(content), size=24)
+            # Replace only after a successful, valid download.
+            with tempfile.NamedTemporaryFile(dir=".", prefix=".font_", delete=False) as f:
+                tmp_name = f.name
+                f.write(content)
+            os.replace(tmp_name, font_name)
+            tmp_name = None
+            logger.info(f"Downloaded {font_name}")
+        except Exception as e:
+            logger.error(f"Failed to download {font_name}: {e}")
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                os.remove(tmp_name)
 
 def clean_markdown(text: str) -> str:
     if not text:
@@ -1197,11 +1227,11 @@ def _fit_story_text(draw, text, box, min_size, max_size, line_gap_ratio=0.18, pa
     x1, y1, x2, y2 = box
     max_w = x2 - x1
     max_h = y2 - y1
-    selected_font = load_font(FONT_MONTSERRAT_BLACK, min_size)
+    selected_font = _story_digital_font(min_size)
     selected_gap = 8
     selected_paragraph_gap = 12
     for size in range(max_size, min_size - 1, -1):
-        font = load_font(FONT_MONTSERRAT_BLACK, size)
+        font = _story_digital_font(size)
         lines = _wrap_text_preserve_paragraphs(draw, text, font, max_w)
         if not lines:
             continue
@@ -8847,23 +8877,128 @@ _insta_I_TITLE_THREE_LINE_MIN_SIZE =40
 
 _insta_I_TITLE_BLOCK_MAX_H =300 
 
-def _insta_load_font(size, weight='regular'):
-    font_names = {
-        'black': ["Inter-Black.ttf"] + _insta_FONT_PATHS,
-        'bold': ["Inter-Bold.ttf", "Inter-Black.ttf"] + _insta_FONT_PATHS,
-        'bold_text': ["Inter-Bold.ttf", "Inter-Black.ttf"] + _insta_FONT_PATHS,
-        'medium': [_insta_FONT_PATHS[3], _insta_FONT_PATHS[1], _insta_FONT_PATHS[5]],
-        'regular': ["Inter-Regular.ttf", "Inter-Bold.ttf"] + _insta_FONT_PATHS[4:]
-    }
-    paths = font_names.get(weight, ["Inter-Regular.ttf", "Inter-Bold.ttf"] + _insta_FONT_PATHS[4:])
-    for path in paths:
-        try:
-            if os.path.exists(path):
-                return ImageFont.truetype(path, size)
-        except Exception:
+# Use the precise font family/weight from the 21 December story templates.
+# A regular face must not be used just because the bold file is absent.
+_story_font_choices = set()
+_story_font_choice_lock = threading.Lock()
+
+def _story_font_weight(font):
+    family, style = font.getname()
+    name = re.sub(r"[^a-z]", "", (family + " " + style).lower())
+    if "black" in name or "heavy" in name: return 900
+    if "extrabold" in name or "ultrabold" in name: return 800
+    if "semibold" in name or "demibold" in name: return 600
+    if "bold" in name: return 700
+    if "medium" in name: return 500
+    if "light" in name or "thin" in name: return 300
+    return 400
+
+def _story_open_font(source, family, weight, size, require_variable=False):
+    """Load a verified face, choosing variable axes by name rather than index."""
+    font = ImageFont.truetype(source, size=size)
+    font_family, style = font.getname()
+    if not font_family.lower().replace(" ", "").startswith(family.lower()):
+        raise ValueError(f"Unexpected font family: {font_family}")
+    if any(x in (font_family+" "+style).lower() for x in ("italic", "oblique")):
+        raise ValueError("Italic font is not a story font")
+    try:
+        axes = font.get_variation_axes()
+    except (OSError, AttributeError):
+        axes = []
+    values = []
+    has_weight = False
+    for axis in axes:
+        name = axis.get("name", b"")
+        if isinstance(name, bytes):
+            name = name.decode("utf-8", "replace")
+        name = re.sub(r"[^a-z]", "", name.lower())
+        value = axis["default"]
+        if name in ("weight", "wght"):
+            if not axis["minimum"] <= weight <= axis["maximum"]:
+                raise ValueError("Requested weight unavailable")
+            value = weight
+            has_weight = True
+        elif name in ("opticalsize", "opsz"):
+            # Match the static text face's default optical size.
+            value = max(axis["minimum"], min(axis["maximum"], 14))
+        values.append(value)
+    if has_weight:
+        font.set_variation_by_axes(values)
+    elif require_variable or _story_font_weight(font) != weight:
+        raise ValueError("Requested font weight missing")
+    return font
+
+def _story_log_font(family, weight, source, fallback=False):
+    key = (family, weight, str(source), fallback)
+    with _story_font_choice_lock:
+        if key in _story_font_choices:
+            return
+        _story_font_choices.add(key)
+    msg = "STORY FONT: %s %s -> %s"
+    if fallback:
+        logger.warning(msg + " (fallback; intended face unavailable)", family, weight, source)
+    else:
+        logger.info(msg, family, weight, source)
+
+def _story_load_weight(family, weight, size):
+    if family == "inter":
+        static = {
+            900: ("Inter-Black.ttf", "Inter-Black.otf"),
+            700: ("Inter-Bold.ttf", "Inter-Bold.otf"),
+            500: ("Inter-Medium.ttf", "Inter-Medium.otf"),
+            400: ("Inter-Regular.ttf", "Inter-Regular.otf"),
+        }.get(weight, ())
+        variable = "Inter-Variable.ttf"
+    else:
+        static = ("Montserrat-Black.ttf", "Montserrat-Black.otf")
+        variable = "Montserrat-Variable.ttf"
+    for path in (*static, variable):
+        if not os.path.isfile(path):
             continue
-    logging.warning(f"⚠️ Шрифт не найден (weight={weight}, size={size})")
-    return ImageFont.load_default()
+        try:
+            font = _story_open_font(path, family, weight, size)
+            _story_log_font(family, weight, path)
+            return font
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            continue
+    # Prefer the same family with the nearest available weight over changing
+    # the whole typeface, but never silently mistake Regular for Black/Bold.
+    if weight >= 700:
+        for path, alternate in (
+            (("Inter-ExtraBold.ttf" if family == "inter" else "Montserrat-ExtraBold.ttf"), 800),
+            (("Inter-Bold.ttf" if family == "inter" else "Montserrat-Bold.ttf"), 700),
+        ):
+            try:
+                font = _story_open_font(path, family, alternate, size)
+                _story_log_font(family, weight, path, True)
+                return font
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                continue
+    path = ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+            if weight >= 700 else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    # Keep a scalable, Cyrillic-capable fallback rather than Pillow's tiny
+    # default bitmap font, whose metrics would break heading layout.
+    try:
+        font = ImageFont.truetype(path, size=size)
+    except OSError as exc:
+        raise RuntimeError(f"Story font {family} {weight} unavailable") from exc
+    _story_log_font(family, weight, path, True)
+    return font
+
+def _insta_load_font(size, weight='regular'):
+    weights = {'black':900, 'bold':700, 'bold_text':700, 'medium':500, 'regular':400}
+    return _story_load_weight("inter", weights.get(weight,400), size)
+
+def _story_digital_font(size):
+    return _story_load_weight("montserrat", 900, size)
+
+def _story_font_startup_check():
+    for family, weight in (("inter",900), ("inter",700), ("inter",400), ("montserrat",900)):
+        try:
+            _story_load_weight(family, weight, 36)
+        except Exception as exc:
+            logger.warning("STORY FONT: cannot initialize %s %s: %s", family, weight, exc)
+
 
 def _insta_remove_emojis (text :str )->str :
     if not text :
@@ -10300,10 +10435,11 @@ for _timed_name in ("tg_file_bytes", "make_card", "render_template_video", "send
     globals()[_timed_name] = _timed_operation(globals()[_timed_name])
 
 if __name__ == "__main__":
-    logger.info("Starting bot... BUILD reference-headlines-20261229")
+    logger.info("Starting bot... BUILD story-font-weights-20261229")
     try:
         download_fonts()
         ensure_fonts()
+        _story_font_startup_check()
         for attempt in range(3):
             if _shutdown_requested.is_set():
                 break
