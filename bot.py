@@ -1040,113 +1040,132 @@ def apply_top_blur_band(img: Image.Image, band_pct: float = AM_TOP_BLUR_PCT, rad
 # =========================
 # TEXT WRAPPING FUNCTIONS
 # =========================
-def _balanced_headline_lines(text, measure, max_width, max_lines=6, strict=True, exact_lines=None, word_cap=None):
-    """Keep words intact; prefer two/three words and avoid orphan words."""
-    from functools import lru_cache
-    words = (text or "").split()
+def _post_title_font(font_name: str, size: int):
+    try:
+        return ImageFont.truetype(font_name, size=size)
+    except Exception:
+        try:
+            return ImageFont.truetype(FONT_FALLBACK, size=size)
+        except:
+            return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size=size)
+
+def wrap_text_center(draw, text: str, font, max_width: int, max_lines: int = 6) -> Tuple[List[str], bool]:
+    words = text.split()
     if not words:
-        return [""]
-    n = len(words)
-    max_lines = max(1, min(max_lines, n))
-    exact_lines = min(exact_lines, n) if exact_lines else None
-    limit = exact_lines or max_lines
-    preferred_cap = word_cap or max(3, (n + limit - 1) // limit)
-    max_words = preferred_cap if strict else n
-    min_singles = max(0, 2 * exact_lines - n) if exact_lines else int(n == 1)
-    @lru_cache(maxsize=None)
-    def width(i, j):
-        return measure(" ".join(words[i:j]))
-    @lru_cache(maxsize=None)
-    def solve(i, remaining, singles):
-        if i == n:
-            return (0.0, ()) if exact_lines is None or remaining == 0 else None
-        if remaining <= 0:
-            return None
-        best = None
-        for j in range(i+1, min(n, i+max_words)+1):
-            count = j-i
-            next_singles = singles + (count == 1)
-            if strict and next_singles > min_singles:
-                continue
-            if exact_lines is not None and n-j < remaining-1:
-                continue
-            if n-j > (remaining-1)*max_words:
-                continue
-            w = width(i,j)
-            if w > max_width:
-                break
-            tail = solve(j, remaining-1, next_singles if strict else 0)
-            if tail is None:
-                continue
-            # A singleton costs far more than a slightly shorter line.
-            penalty = 100.0 if count == 1 and n > 1 else 0.0
-            penalty += max(0, count-3)**2 * 4.0
-            penalty += (1-w/max(1,max_width))**2 + 0.18
-            candidate = (penalty+tail[0], (" ".join(words[i:j]),)+tail[1])
-            if best is None or candidate[0] < best[0]:
-                best = candidate
-        return best
-    result = solve(0, limit, 0)
-    return list(result[1]) if result else None
+        return [""], True
+    lines = []
+    current = words[0]
+    for word in words[1:]:
+        test = current + " " + word
+        if text_width(draw, test, font) <= max_width:
+            current = test
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines, True
 
-def _fit_headline(draw, text, font_loader, sizes, safe_w, max_block_h, max_lines,
-                  height_fn, measure_fn=None):
-    """Prefer a slightly smaller font over a one-word line."""
-    sizes = tuple(sizes)
-    preferred_cap = max(3, (len((text or "").split())+max_lines-1)//max_lines)
-    for strict in (True, False):
-        for size in sizes:
-            font = font_loader(size)
-            measure = (lambda line: measure_fn(font, line)) if measure_fn else (
-                lambda line: text_width(draw, line, font))
-            # Height may favour fewer rows than the width alone suggests.
-            for line_limit in range(max_lines, 0, -1):
-                lines = _balanced_headline_lines(text, measure, safe_w, line_limit, strict, word_cap=preferred_cap)
-                if lines is not None and height_fn(font, lines) <= max_block_h:
-                    return font, lines
-    # Exceptionally long headlines: preserve text, allow a smaller font.
-    for size in range(min(sizes)-1, 0, -1):
-        font = font_loader(size)
-        measure = (lambda line: measure_fn(font, line)) if measure_fn else (
-            lambda line: text_width(draw, line, font))
-        lines = _balanced_headline_lines(text, measure, safe_w, max_lines, False)
-        if lines is not None and height_fn(font, lines) <= max_block_h:
-            return font, lines
-    raise ValueError("Headline cannot fit without clipping")
-
-def wrap_text_center(draw, text, font, max_width, max_lines=6):
-    measure = lambda line: text_width(draw, line, font)
-    lines = _balanced_headline_lines(text, measure, max_width, max_lines, True)
-    if lines is None:
-        lines = _balanced_headline_lines(text, measure, max_width, max_lines, False)
-    return (lines, True) if lines is not None else ([text or ""], False)
-
-def wrap_no_truncate(draw, text, font, max_width, max_lines=6):
-    return wrap_text_center(draw, text, font, max_width, max_lines)
-
-def fit_text_block(draw, text, font_path, safe_w, max_block_h,
-                   max_lines=6, start_size=90, min_size=16, line_spacing_ratio=0.22):
-    def geometry(font, lines):
+def fit_text_block_center(draw, text: str, font_path: str, safe_w: int, max_block_h: int,
+                          max_lines: int = 6, start_size: int = 90, min_size: int = 16,
+                          line_spacing_ratio: float = 0.22):
+    text = (text or "").strip()
+    if not text:
+        text = " "
+    size = start_size
+    while size >= min_size:
+        font = load_font(font_path, size)
+        lines, ok = wrap_text_center(draw, text, font, safe_w, max_lines=max_lines)
+        spacing = int(size * line_spacing_ratio)
         heights = []
+        total_h = 0
+        max_w = 0
         for ln in lines:
-            bb = draw.textbbox((0,0), ln, font=font)
-            heights.append(bb[3]-bb[1])
-        spacing = int(font.size * line_spacing_ratio)
-        total_h = sum(heights) + spacing * max(0,len(lines)-1)
-        return heights, spacing, max(total_h, len(lines)*font.size+2*max(0,len(lines)-1))
-    sizes = list(range(start_size, min_size-1, -2))
-    if not sizes or sizes[-1] != min_size:
-        sizes.append(min_size)
-    font, lines = _fit_headline(draw, text, lambda size: load_font(font_path,size),
-                                sizes, safe_w, max_block_h, max_lines,
-                                lambda f, ls: geometry(f,ls)[2])
-    heights, spacing, total_h = geometry(font, lines)
+            bb = draw.textbbox((0, 0), ln, font=font)
+            lw = bb[2] - bb[0]
+            lh = bb[3] - bb[1]
+            heights.append(lh)
+            total_h += lh
+            max_w = max(max_w, lw)
+        total_h += spacing * (len(lines) - 1)
+        if ok and max_w <= safe_w and total_h <= max_block_h:
+            return font, lines, heights, spacing, total_h
+        size -= 2
+    font = load_font(font_path, min_size)
+    lines, _ = wrap_text_center(draw, text, font, safe_w, max_lines=max_lines)
+    spacing = int(min_size * line_spacing_ratio)
+    heights = []
+    total_h = 0
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=font)
+        lh = bb[3] - bb[1]
+        heights.append(lh)
+        total_h += lh
+    total_h += spacing * (len(lines) - 1)
     return font, lines, heights, spacing, total_h
 
-def fit_text_block_center(draw, text, font_path, safe_w, max_block_h,
-                          max_lines=6, start_size=90, min_size=16, line_spacing_ratio=0.22):
-    return fit_text_block(draw, text, font_path, safe_w, max_block_h,
-                          max_lines, start_size, min_size, line_spacing_ratio)
+def wrap_no_truncate(draw, text: str, font, max_width: int, max_lines: int = 6):
+    words = [w for w in (text or "").split() if w.strip()]
+    if not words:
+        return [""], True
+    lines = []
+    cur = ""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        test = (cur + " " + w).strip()
+        if text_width(draw, test, font) <= max_width:
+            cur = test
+            i += 1
+        else:
+            if not cur:
+                return [words[i]], False
+            lines.append(cur)
+            cur = ""
+            if len(lines) >= max_lines:
+                return lines, False
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        return lines[:max_lines], False
+    return lines, True
+
+def fit_text_block(draw, text: str, font_path: str, safe_w: int, max_block_h: int,
+                   max_lines: int = 6, start_size: int = 90, min_size: int = 16,
+                   line_spacing_ratio: float = 0.22):
+    text = (text or "").strip()
+    if not text:
+        text = " "
+    size = start_size
+    while size >= min_size:
+        font = _post_title_font(font_path, size)
+        lines, ok = wrap_no_truncate(draw, text, font, safe_w, max_lines=max_lines)
+        spacing = int(size * line_spacing_ratio)
+        heights = []
+        total_h = 0
+        max_w = 0
+        for ln in lines:
+            bb = draw.textbbox((0, 0), ln, font=font)
+            lw = bb[2] - bb[0]
+            lh = bb[3] - bb[1]
+            heights.append(lh)
+            total_h += lh
+            max_w = max(max_w, lw)
+        total_h += spacing * (len(lines) - 1)
+        if ok and max_w <= safe_w and total_h <= max_block_h:
+            return font, lines, heights, spacing, total_h
+        size -= 2
+    font = _post_title_font(font_path, min_size)
+    lines, _ = wrap_no_truncate(draw, text, font, safe_w, max_lines=max_lines)
+    spacing = int(min_size * line_spacing_ratio)
+    heights = []
+    total_h = 0
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=font)
+        lh = bb[3] - bb[1]
+        heights.append(lh)
+        total_h += lh
+    total_h += spacing * (len(lines) - 1)
+    return font, lines, heights, spacing, total_h
 
 def _wrap_text_preserve_paragraphs(draw, text, font, max_w):
     paragraphs = [p.strip() for p in (text or "").replace("\r", "\n").split("\n")]
@@ -1206,11 +1225,11 @@ def _fit_story_text(draw, text, box, min_size, max_size, line_gap_ratio=0.18, pa
     return selected_font, selected_gap, selected_paragraph_gap
 
 def _draw_story_text(draw, text, box, font, fill=(255, 255, 255), align="center", valign="center",
-                     line_gap=10, paragraph_gap_extra=10, lines_override=None):
+                     line_gap=10, paragraph_gap_extra=10):
     x1, y1, x2, y2 = box
     max_w = x2 - x1
     max_h = y2 - y1
-    lines = lines_override if lines_override is not None else _wrap_text_preserve_paragraphs(draw, text, font, max_w)
+    lines = _wrap_text_preserve_paragraphs(draw, text, font, max_w)
     if not lines:
         return
     line_h = font.getbbox("Ag")[3] - font.getbbox("Ag")[1]
@@ -1681,11 +1700,12 @@ def make_card_am(photo_bytes: bytes, title_text: str, am_lines=None) -> BytesIO:
     text_zone_h = band_h - 2 * text_zone_top
     words = text.split() or [" "]
 
-    # Keep the requested 3/4 lines; reduce type size rather than strand words.
+    # Try all balanced layouts up to five lines; no rigid word limit.
+    # Use the largest common font that fits, then prefer fuller lines.
     from functools import lru_cache
     for size in range(int(img.height * 0.085), 0, -1):
-        font = load_font(FONT_AM, size)
-        fallback = load_font(FONT_MONTSERRAT_BLACK, size)
+        font = _post_title_font(FONT_AM, size)
+        fallback = _post_title_font(FONT_MONTSERRAT_BLACK, size)
         # Intro Inline may omit punctuation; use a bold companion font for it.
         punctuation = set('"“”„«»‹›%‰-–—−\\/’‘\'')
         def runs(line):
@@ -1714,29 +1734,24 @@ def make_card_am(photo_bytes: bytes, title_text: str, am_lines=None) -> BytesIO:
             bb = mixed_bbox(line)
             return line, bb, bb[2]-bb[0], bb[3]-bb[1]
         @lru_cache(maxsize=None)
-        def layout(i, remaining, height_left, singles_left, word_cap):
+        def layout(i, remaining, height_left):
             if remaining == 0:
                 return (0, []) if i == len(words) else None
             best = None
-            for j in range(i+1, min(i+word_cap+1, len(words)-remaining+2)):
-                single = int(j-i == 1)
-                if single > singles_left:
-                    continue
+            for j in range(i+1, len(words)-remaining+2):
                 line, bb, width, height = metrics(i, j)
                 used = height + (spacing if remaining > 1 else 0)
                 if width > safe_w or used > height_left:
                     continue
-                tail = layout(j, remaining-1, height_left-used, singles_left-single, word_cap)
+                tail = layout(j, remaining-1, height_left-used)
                 if tail is None:
                     continue
-                cost = (safe_w-width)**2 + safe_w**2 * (single*100 + max(0,j-i-3)**2*4) + tail[0]
+                cost = (safe_w-width)**2 + tail[0]
                 if best is None or cost < best[0]:
                     best = (cost, [(line, bb, width, height)] + tail[1])
             return best
         counts = [min(am_lines, len(words))] if am_lines in (3, 4) else range(1, min(5, len(words))+1)
-        options = [layout(0, n, text_zone_h, max(0,2*n-len(words)),
-                          max(3, (len(words)+(n if am_lines in (3,4) else 5)-1)//(n if am_lines in (3,4) else 5)))
-                   for n in counts]
+        options = [layout(0, n, text_zone_h) for n in counts]
         options = [v for v in options if v is not None]
         if options:
             rows = min(options, key=lambda v: v[0])[1]
@@ -1779,15 +1794,8 @@ def make_card_fdr_story(photo_bytes: bytes, title: str, body_text: str) -> Bytes
     body_text=strip_html_tags(body_text or '')
     draw.rounded_rectangle((28,610,692,840),radius=34,fill='#6828df')
     box=(60,630,660,820)
-    def title_height(f, lines):
-        bb = f.getbbox("Ag")
-        h = bb[3]-bb[1]
-        return len(lines)*(h+max(4,int(h*0.18)))
-    font, title_lines = _fit_headline(draw,title,lambda size:load_font(FONT_MONTSERRAT_BLACK,size),
-                                      range(54,21,-1),600,190,4,title_height)
-    line_h=font.getbbox("Ag")[3]-font.getbbox("Ag")[1]
-    gap=max(4,int(line_h*0.18))
-    _draw_story_text(draw,title,box,font,fill='white',align='left',valign='center',line_gap=gap,lines_override=title_lines)
+    font,gap,para=_fit_story_text(draw,title,box,22,54)
+    _draw_story_text(draw,title,box,font,fill='white',align='left',valign='center',line_gap=gap,paragraph_gap_extra=para)
     box=(60,865,660,1170)
     font,gap,para=_fit_story_text(draw,body_text,box,14,35)
     _draw_story_text(draw,body_text,box,font,fill='#211b30',align='left',valign='top',line_gap=gap,paragraph_gap_extra=para)
@@ -8839,32 +8847,23 @@ _insta_I_TITLE_THREE_LINE_MIN_SIZE =40
 
 _insta_I_TITLE_BLOCK_MAX_H =300 
 
-def _insta_load_font (size ,weight ='regular'):
-    font_names ={
-    'black':["Inter-Black.ttf"]+_insta_FONT_PATHS ,
-    'bold':["Inter-Bold.ttf","Inter-Black.ttf"]+_insta_FONT_PATHS ,
-    'bold_text':["Inter-Bold.ttf","Inter-Black.ttf"]+_insta_FONT_PATHS ,
-    'medium':[_insta_FONT_PATHS [3 ],_insta_FONT_PATHS [1 ],_insta_FONT_PATHS [5 ]],
-    'regular':["Inter-Regular.ttf","Inter-Bold.ttf"]+_insta_FONT_PATHS [4 :]
+def _insta_load_font(size, weight='regular'):
+    font_names = {
+        'black': ["Inter-Black.ttf"] + _insta_FONT_PATHS,
+        'bold': ["Inter-Bold.ttf", "Inter-Black.ttf"] + _insta_FONT_PATHS,
+        'bold_text': ["Inter-Bold.ttf", "Inter-Black.ttf"] + _insta_FONT_PATHS,
+        'medium': [_insta_FONT_PATHS[3], _insta_FONT_PATHS[1], _insta_FONT_PATHS[5]],
+        'regular': ["Inter-Regular.ttf", "Inter-Bold.ttf"] + _insta_FONT_PATHS[4:]
     }
-    paths =font_names .get (weight ,["Inter-Regular.ttf","Inter-Bold.ttf"]+_insta_FONT_PATHS [4 :])
-    preferred = paths[:1] if weight == 'black' else paths[:2]
-    for path in preferred:
-        try: return ImageFont.truetype(path, size)
-        except OSError: pass
-    try:
-        f = ImageFont.truetype('Inter-Variable.ttf', size)
-        f.set_variation_by_axes([14, {'black':900,'bold':700,'bold_text':700,'medium':500,'regular':400}.get(weight,400)])
-        return f
-    except Exception: pass
-    for path in paths :
-        try :
-            if os .path .exists (path ):
-                return ImageFont .truetype (path ,size )
-        except Exception :
-            continue 
-    logging .warning (f"⚠️ Шрифт не найден (weight={weight }, size={size })")
-    return ImageFont .load_default ()
+    paths = font_names.get(weight, ["Inter-Regular.ttf", "Inter-Bold.ttf"] + _insta_FONT_PATHS[4:])
+    for path in paths:
+        try:
+            if os.path.exists(path):
+                return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    logging.warning(f"⚠️ Шрифт не найден (weight={weight}, size={size})")
+    return ImageFont.load_default()
 
 def _insta_remove_emojis (text :str )->str :
     if not text :
@@ -9065,15 +9064,39 @@ def _insta_generate_story_insta (photo_path ,title ,content ,theme ="dark",reser
 
     max_width =_insta_IW -2 *_insta_I_MARGIN_X 
 
-    def title_height(font, lines):
-        bb = draw.textbbox((0,0),"A",font=font)
-        plate_h = bb[3]-bb[1]+2*_insta_I_TITLE_PLATE_PAD_Y
-        return len(lines)*plate_h+max(0,len(lines)-1)*_insta_I_TITLE_LINE_GAP
-    title_font, title_lines = _fit_headline(
-        draw, title.upper(), lambda size: _insta_load_font(size,'black'),
-        range(_insta_I_TITLE_FONT_MAX,_insta_I_TITLE_FONT_MIN-1,-1),
-        max_width-2*_insta_I_TITLE_PLATE_PAD_X, _insta_I_TITLE_BLOCK_MAX_H,4,title_height)
-    title_font_size = title_font.size
+    # ========== 1) Пытаемся уложить заголовок в 3 строки ==========
+    title_font_size, title_lines = None, []
+    for size in range(_insta_I_TITLE_FONT_MAX, _insta_I_TITLE_THREE_LINE_MIN_SIZE - 1, -1):
+        tf = _insta_load_font(size, 'black')
+        lines = _insta_wrap_title_by_width(draw, title, tf, max_width - 2 * _insta_I_TITLE_PLATE_PAD_X)
+        lb = draw.textbbox((0, 0), "A", font=tf)
+        lh = lb[3] - lb[1]
+        plate_h = lh + 2 * _insta_I_TITLE_PLATE_PAD_Y
+        total_h = len(lines) * plate_h + (len(lines) - 1) * _insta_I_TITLE_LINE_GAP
+        if len(lines) <= 3 and total_h <= _insta_I_TITLE_BLOCK_MAX_H:
+            title_font_size, title_lines = size, lines
+            break
+
+    # ========== 2) Если в 3 строки не влезло — разрешаем 4 строки ==========
+    if not title_lines:
+        for size in range(_insta_I_TITLE_FONT_MAX, _insta_I_TITLE_FONT_MIN - 1, -1):
+            tf = _insta_load_font(size, 'black')
+            lines = _insta_wrap_title_by_width(draw, title, tf, max_width - 2 * _insta_I_TITLE_PLATE_PAD_X)
+            lb = draw.textbbox((0, 0), "A", font=tf)
+            lh = lb[3] - lb[1]
+            plate_h = lh + 2 * _insta_I_TITLE_PLATE_PAD_Y
+            total_h = len(lines) * plate_h + (len(lines) - 1) * _insta_I_TITLE_LINE_GAP
+            if len(lines) <= 4 and total_h <= _insta_I_TITLE_BLOCK_MAX_H:
+                title_font_size, title_lines = size, lines
+                break
+
+    # ========== 3) Фолбэк — минимальный шрифт ==========
+    if not title_lines:
+        tf = _insta_load_font(_insta_I_TITLE_FONT_MIN, 'black')
+        title_lines = _insta_wrap_title_by_width(draw, title, tf, max_width - 2 * _insta_I_TITLE_PLATE_PAD_X)
+        title_font_size = _insta_I_TITLE_FONT_MIN
+
+    title_font = _insta_load_font(title_font_size, 'black')
     lb =draw .textbbox ((0 ,0 ),"A",font =title_font )
     lh =lb [3 ]-lb [1 ]
     plate_h =lh +2 *_insta_I_TITLE_PLATE_PAD_Y 
@@ -9097,7 +9120,7 @@ def _insta_generate_story_insta (photo_path ,title ,content ,theme ="dark",reser
     available_h =_insta_IH -text_y -bottom_reserve 
     if available_h <60 :
         available_h =60 
-    text_line_max_width = max_width - 4 
+    text_line_max_width =max_plate_w -4 
 
     blocks =_insta_split_content_blocks (content )
 
@@ -9231,16 +9254,51 @@ def _fider_classic_canvas(title, content, rubric, highlight_words, theme, photo_
 
     title_y = _fc_TITLE_TOP
     max_title_height = 380
-    def title_height(font, lines):
-        bb = draw.textbbox((0,0),"A",font=font)
-        return len(lines)*(bb[3]-bb[1])+max(0,len(lines)-1)*_fc_TITLE_LINE_SPACING
-    def title_width(font, line):
-        words = line.split()
-        return sum(text_width(draw, word,font) for word in words)+10*max(0,len(words)-1)
-    title_font, title_lines = _fit_headline(
-        draw,title.upper(),lambda size:_insta_load_font(size,'bold'),
-        range(72,31,-2),_fc_TITLE_MAX_WIDTH,max_title_height,4,title_height,title_width)
-    title_font_size = title_font.size
+    title_font_size = 56
+    title_lines = []
+
+    for size in range(72, 32, -2):
+        tf = _insta_load_font(size, 'bold')
+        words = title.upper().split()
+        lines, cur = [], []
+        for word in words:
+            test = ' '.join(cur + [word])
+            bb = draw.textbbox((0, 0), test, font=tf)
+            if bb[2] - bb[0] <= _fc_TITLE_MAX_WIDTH:
+                cur.append(word)
+            else:
+                if cur:
+                    lines.append(' '.join(cur))
+                cur = [word]
+        if cur:
+            lines.append(' '.join(cur))
+        if lines:
+            lb = draw.textbbox((0, 0), "A", font=tf)
+            lh = lb[3] - lb[1]
+            th = len(lines) * lh + (len(lines) - 1) * _fc_TITLE_LINE_SPACING
+            if th <= max_title_height and len(lines) <= 4:
+                title_font_size = size
+                title_lines = lines
+                break
+    else:
+        tf = _insta_load_font(32, 'bold')
+        words = title.upper().split()
+        lines, cur = [], []
+        for word in words:
+            test = ' '.join(cur + [word])
+            bb = draw.textbbox((0, 0), test, font=tf)
+            if bb[2] - bb[0] <= _fc_TITLE_MAX_WIDTH:
+                cur.append(word)
+            else:
+                if cur:
+                    lines.append(' '.join(cur))
+                cur = [word]
+        if cur:
+            lines.append(' '.join(cur))
+        title_lines = lines
+        title_font_size = 32
+
+    title_font = _insta_load_font(title_font_size, 'bold')
     purple_font = _insta_load_font(title_font_size, 'bold')
     lb = draw.textbbox((0, 0), "A", font=title_font)
     lh = lb[3] - lb[1]
@@ -10242,7 +10300,7 @@ for _timed_name in ("tg_file_bytes", "make_card", "render_template_video", "send
     globals()[_timed_name] = _timed_operation(globals()[_timed_name])
 
 if __name__ == "__main__":
-    logger.info("Starting bot... BUILD balanced-headlines-20261229")
+    logger.info("Starting bot... BUILD reference-headlines-20261229")
     try:
         download_fonts()
         ensure_fonts()
